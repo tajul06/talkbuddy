@@ -57,8 +57,6 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(settings.database, "path", str(db_path))
 
     monkeypatch.setattr(app_main, "VADService", _StubSyncService)
-    monkeypatch.setattr(app_main, "STTService", _StubSyncService)
-    monkeypatch.setattr(app_main, "WhisperCppService", _StubSyncService)
     monkeypatch.setattr(app_main, "STTManager", _StubSTTManager)
     monkeypatch.setattr(app_main, "LLMService", _StubLLMService)
     monkeypatch.setattr(app_main, "TTSService", _StubSyncService)

@@ -13,8 +13,7 @@ from app.core.logging import setup_logging, get_logger
 from app.api import experiments
 from app.api.v1 import health, text_rest, voice_rest, sessions, config, websocket, memories
 from app.services.vad_service import VADService
-from app.services.stt_service import STTEngine, STTManager, STTService
-from app.services.whisper_cpp_service import WhisperCppService
+from app.services.stt_service import STTEngine, STTManager
 from app.services.llm_service import LLMService
 from app.services.tts_service import TTSService
 from app.services.db_service import SQLiteService

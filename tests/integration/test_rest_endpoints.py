@@ -32,6 +32,18 @@ class _StubLLMService:
         pass
 
 
+class _StubSTTManager:
+    def __init__(self, *args, initial_engine: str = "whisper", **kwargs):
+        self.is_loaded = True
+        self.engine = initial_engine
+
+    async def initialize(self) -> int:
+        return 0
+
+    async def shutdown(self) -> None:
+        pass
+
+
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     """Create a TestClient backed by a temporary SQLite database and stubbed AI models."""
@@ -39,8 +51,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(settings.database, "path", str(db_path))
 
     monkeypatch.setattr(app_main, "VADService", _StubSyncService)
-    monkeypatch.setattr(app_main, "STTService", _StubSyncService)
-    monkeypatch.setattr(app_main, "WhisperCppService", _StubSyncService)
+    monkeypatch.setattr(app_main, "STTManager", _StubSTTManager)
     monkeypatch.setattr(app_main, "LLMService", _StubLLMService)
     monkeypatch.setattr(app_main, "TTSService", _StubSyncService)
 

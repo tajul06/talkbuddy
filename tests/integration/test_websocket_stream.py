@@ -42,14 +42,15 @@ class _StubVADService:
 
 
 class _StubSTTService:
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, initial_engine: str = "whisper", **kwargs):
         self.is_loaded = True
+        self.engine = initial_engine
         self.transcript = "Tell me a joke"
 
-    def initialize(self) -> None:
-        pass
+    async def initialize(self) -> int:
+        return 0
 
-    def shutdown(self) -> None:
+    async def shutdown(self) -> None:
         pass
 
     async def transcribe(self, audio: np.ndarray) -> str:
@@ -123,8 +124,7 @@ def ws_env(tmp_path, monkeypatch):
     monkeypatch.setattr(settings.database, "path", str(db_path))
 
     monkeypatch.setattr(app_main, "VADService", _StubVADService)
-    monkeypatch.setattr(app_main, "STTService", _StubSTTService)
-    monkeypatch.setattr(app_main, "WhisperCppService", _StubSTTService)
+    monkeypatch.setattr(app_main, "STTManager", _StubSTTService)
     monkeypatch.setattr(app_main, "LLMService", _StubLLMService)
     monkeypatch.setattr(app_main, "TTSService", _StubTTSService)
 
