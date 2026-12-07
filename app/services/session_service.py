@@ -7,7 +7,7 @@ via SQL database and memory service.
 import asyncio
 import time
 import uuid
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Coroutine, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -20,6 +20,16 @@ from app.services.memory_service import MemoryService
 from app.services.memory_worker import MemoryWorker, handle_session_end
 
 logger = get_logger()
+
+
+def _schedule_task(coro: Coroutine[Any, Any, Any]) -> None:
+    """Schedule a coroutine on the running event loop, or close it if no loop is running."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        coro.close()
+        return
+    loop.create_task(coro)
 
 
 class ChatMessage(BaseModel):
@@ -139,7 +149,7 @@ class SessionService:
 
         # Create session in database
         if self.db:
-            asyncio.create_task(self.db.create_session(session_id, user_id))
+            _schedule_task(self.db.create_session(session_id, user_id))
 
         logger.debug(f"Created session {session_id} for user {user_id}")
         return session
@@ -167,19 +177,19 @@ class SessionService:
         self._cleanup_expired()
         return self._sessions.get(session_id)
 
-    def delete(self, session_id: str) -> bool:
+    def delete(self, session_id: str, summarize: bool = True) -> bool:
         """
-        Delete a session by ID and trigger memory consolidation.
+        Delete a session by ID and optionally trigger memory consolidation.
         """
         session = self._sessions.get(session_id)
         if session:
             # Trigger background memory processing
-            if self.memory_worker and self.db:
+            if summarize and self.memory_worker and self.db:
                 history_dicts = [
                     {"role": m.role, "content": m.content}
                     for m in session.history[1:]
                 ]
-                asyncio.create_task(
+                _schedule_task(
                     handle_session_end(
                         self.memory_worker,
                         session_id,
@@ -196,7 +206,7 @@ class SessionService:
     def mark_session_ended(self, session_id: str) -> None:
         """Mark a session as ended in the database."""
         if self.db:
-            asyncio.create_task(self.db.end_session(session_id))
+            _schedule_task(self.db.end_session(session_id))
 
     def count(self) -> int:
         """Get the number of active sessions."""
@@ -236,7 +246,7 @@ class SessionService:
                 except Exception as e:
                     logger.error(f"Failed to sync message: {e}")
 
-        asyncio.create_task(_sync())
+        _schedule_task(_sync())
 
 
 # Global session service singleton

@@ -171,7 +171,7 @@ async def delete_session(session_id: str) -> dict:
     """
     Delete a conversation session and its persisted history.
     """
-    deleted = session_service.delete(session_id)
+    deleted = session_service.delete(session_id, summarize=False)
     db_deleted = False
     if db_service and db_service.is_connected:
         db_deleted = await db_service.delete_session_record(session_id)

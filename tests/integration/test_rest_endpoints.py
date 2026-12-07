@@ -185,3 +185,76 @@ def test_delete_session_removes_persisted_record(client: TestClient):
 
     assert client.get("/api/v1/sessions/past-sess-2").status_code == 404
     assert client.get("/api/v1/sessions/history?user_id=default_user").json() == []
+
+
+def test_memory_summaries_normalizes_list_fields(client: TestClient):
+    db = memories.db_service
+    assert db is not None and db.is_connected
+
+    async def _seed():
+        await db.create_session(
+            session_id="summary-list-sess",
+            user_id="default_user",
+        )
+        # MemoryWorker persists topics, decisions, and unresolved as JSON lists
+        await db.add_session_summary(
+            session_id="summary-list-sess",
+            user_id="default_user",
+            topics=["python", "sqlite"],
+            decisions=["use WAL mode"],
+            unresolved=[],
+            mood="focused",
+            summary_text="Configured SQLite persistence.",
+        )
+
+    asyncio.run(_seed())
+
+    resp = client.get("/api/v1/memory/summaries?user_id=default_user")
+    assert resp.status_code == 200
+    items = resp.json()
+    assert len(items) == 1
+    assert items[0]["topics"] == {"items": ["python", "sqlite"]}
+    assert items[0]["decisions"] == {"items": ["use WAL mode"]}
+    assert items[0]["unresolved"] == {}
+
+
+def test_delete_active_session_skips_memory_summarization(client: TestClient, monkeypatch):
+    called = False
+
+    async def _fail_if_called(*args, **kwargs):
+        nonlocal called
+        called = True
+
+    monkeypatch.setattr("app.services.session_service.handle_session_end", _fail_if_called)
+
+    create_resp = client.post("/api/v1/sessions", json={"session_id": "active-del-sess", "user_id": "default_user"})
+    assert create_resp.status_code == 200
+    session = session_service.get("active-del-sess")
+    assert session is not None
+    session.add_message("user", "Hello before delete")
+
+    del_resp = client.delete("/api/v1/sessions/active-del-sess")
+    assert del_resp.status_code == 200
+    assert del_resp.json() == {"session_id": "active-del-sess", "status": "deleted"}
+    assert called is False
+    assert session_service.get("active-del-sess") is None
+    assert client.get("/api/v1/sessions/active-del-sess").status_code == 404
+
+
+def test_session_service_sync_calls_safe_without_running_loop(tmp_path):
+    from unittest.mock import AsyncMock
+    from app.core.config import DatabaseSettings
+    from app.services.db_service import SQLiteService
+    from app.services.session_service import SessionService
+
+    db = SQLiteService(DatabaseSettings(path=str(tmp_path / "no_loop.db")))
+    db.initialize()
+    try:
+        svc = SessionService(db=db, memory_worker=AsyncMock())
+        s = svc.create(session_id="sync-sess", user_id="default_user")
+        s.add_message("user", "hi")
+        svc.sync_session_to_db(s)
+        svc.mark_session_ended("sync-sess")
+        assert svc.delete("sync-sess") is True
+    finally:
+        db.close()

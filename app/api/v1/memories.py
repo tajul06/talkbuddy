@@ -4,7 +4,7 @@ TalkBuddy — Memory Management REST API endpoints.
 Provides CRUD operations for long-term user facts and session summaries.
 """
 
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -183,6 +183,15 @@ async def delete_all_facts(
         raise HTTPException(status_code=500, detail="Failed to wipe facts")
 
 
+def _normalize_json_dict(val: Any) -> dict:
+    """Normalize JSON fields (which MemoryWorker may store as lists) into dicts."""
+    if isinstance(val, dict):
+        return val
+    if isinstance(val, list):
+        return {"items": val} if val else {}
+    return {}
+
+
 @router.get("/memory/summaries", response_model=List[MemorySummaryResponse], summary="List session summaries")
 async def list_summaries(
     user_id: str = Query(default="default_user", description="User ID"),
@@ -201,9 +210,9 @@ async def list_summaries(
                 id=s.get("id", 0),
                 session_id=s["session_id"],
                 user_id=user_id,
-                topics=s.get("topics", {}),
-                decisions=s.get("decisions", {}),
-                unresolved=s.get("unresolved", {}),
+                topics=_normalize_json_dict(s.get("topics")),
+                decisions=_normalize_json_dict(s.get("decisions")),
+                unresolved=_normalize_json_dict(s.get("unresolved")),
                 mood=s.get("mood"),
                 summary_text=s["summary_text"],
                 created_at=s["created_at"],
