@@ -5,6 +5,7 @@ Each stage runs concurrently: TTS starts on Sentence 1 while LLM generates Sente
 """
 
 import asyncio
+import re
 from typing import AsyncGenerator, Callable, Dict, List, Optional
 
 import numpy as np
@@ -28,6 +29,11 @@ from app.services.vad_service import VADService
 logger = get_logger()
 
 
+def sanitize_tts_text(text: str) -> str:
+    """Strip inline stage directions like *laughs* or [sighs] before TTS synthesis."""
+    return re.sub(r"\*[^*]+\*|\[[^\]]+\]", "", text).strip()
+
+
 class PipelineOrchestrator:
     """
     Manages the full voice pipeline for a single session.
@@ -49,6 +55,9 @@ class PipelineOrchestrator:
         tts_speed: Optional[float] = None,
         vad_min_silence_ms: Optional[int] = None,
         allow_barge_in: bool = True,
+        llm_base_url: Optional[str] = None,
+        llm_api_key: Optional[str] = None,
+        llm_model: Optional[str] = None,
     ):
         self.vad = vad
         self.stt = stt
@@ -67,6 +76,9 @@ class PipelineOrchestrator:
         self.tts_speed = tts_speed
         self.vad_min_silence_ms = vad_min_silence_ms
         self.allow_barge_in = allow_barge_in
+        self.llm_base_url = llm_base_url
+        self.llm_api_key = llm_api_key
+        self.llm_model = llm_model
 
         # Pipeline state
         self._state = STATE_LISTENING
@@ -202,8 +214,16 @@ class PipelineOrchestrator:
         tts_first_audio_time = None
         token_count = 0
 
+        llm_kwargs: Dict[str, str] = {}
+        if self.llm_base_url is not None:
+            llm_kwargs["base_url"] = self.llm_base_url
+        if self.llm_api_key is not None:
+            llm_kwargs["api_key"] = self.llm_api_key
+        if self.llm_model is not None:
+            llm_kwargs["model"] = self.llm_model
+
         try:
-            async for llm_token in self.llm.generate_stream(messages, token):
+            async for llm_token in self.llm.generate_stream(messages, token, **llm_kwargs):
                 if token.is_cancelled():
                     break
 
@@ -221,8 +241,11 @@ class PipelineOrchestrator:
                 for sentence in sentences:
                     if token.is_cancelled():
                         break
+                    cleaned = sanitize_tts_text(sentence)
+                    if not cleaned:
+                        continue
                     tts_start = time.perf_counter()
-                    await self._synthesize_and_enqueue(sentence, token)
+                    await self._synthesize_and_enqueue(cleaned, token)
                     if tts_first_audio_time is None:
                         tts_first_audio_time = time.perf_counter()
                         ttfa = (tts_first_audio_time - pipeline_start) * 1000
@@ -231,7 +254,10 @@ class PipelineOrchestrator:
             # Flush any remaining text in the buffer
             if not token.is_cancelled():
                 for sentence in chunker.flush():
-                    await self._synthesize_and_enqueue(sentence, token)
+                    cleaned = sanitize_tts_text(sentence)
+                    if not cleaned:
+                        continue
+                    await self._synthesize_and_enqueue(cleaned, token)
 
             total_duration = time.perf_counter() - pipeline_start
             logger.info(f"⏱️ Total pipeline: {total_duration*1000:.0f}ms, tokens: {token_count}")
@@ -268,7 +294,10 @@ class PipelineOrchestrator:
             for sentence in sentences:
                 if token.is_cancelled():
                     break
-                await self._synthesize_and_enqueue(sentence, token, voice=voice)
+                cleaned = sanitize_tts_text(sentence)
+                if not cleaned:
+                    continue
+                await self._synthesize_and_enqueue(cleaned, token, voice=voice)
         except Exception as e:
             logger.error(f"speak_text pipeline error: {e}")
         finally:

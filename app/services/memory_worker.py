@@ -49,13 +49,36 @@ class MemoryWorker:
         self.llm = llm
         self.db = db
 
-    async def summarize_session(self, messages: List[Dict[str, str]]) -> Dict[str, Any]:
+    @staticmethod
+    def _build_llm_kwargs(
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> Dict[str, str]:
+        kwargs: Dict[str, str] = {}
+        if base_url is not None:
+            kwargs["base_url"] = base_url
+        if api_key is not None:
+            kwargs["api_key"] = api_key
+        if model is not None:
+            kwargs["model"] = model
+        return kwargs
+
+    async def summarize_session(
+        self,
+        messages: List[Dict[str, str]],
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Generate a session summary using the LLM."""
         conversation = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages)
         summary_prompt = SESSION_SUMMARY_PROMPT + f"\n\nContext:\n{conversation}"
+        llm_kwargs = self._build_llm_kwargs(base_url=base_url, api_key=api_key, model=model)
         try:
             response = self.llm.generate_stream(
-                messages=[{"role": "user", "content": summary_prompt}]
+                messages=[{"role": "user", "content": summary_prompt}],
+                **llm_kwargs,
             )
             if inspect.isawaitable(response):
                 response = await response
@@ -81,13 +104,21 @@ class MemoryWorker:
                 "summary_text": f"Failed: {str(e)}",
             }
 
-    async def extract_facts(self, messages: List[Dict[str, str]]) -> List[Dict[str, Any]]:
+    async def extract_facts(
+        self,
+        messages: List[Dict[str, str]],
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         """Extract long-term user facts from conversation history."""
         conversation = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages)
         fact_prompt = FACT_EXTRACTION_PROMPT + f"\n\nContext:\n{conversation}"
+        llm_kwargs = self._build_llm_kwargs(base_url=base_url, api_key=api_key, model=model)
         try:
             response = self.llm.generate_stream(
-                messages=[{"role": "user", "content": fact_prompt}]
+                messages=[{"role": "user", "content": fact_prompt}],
+                **llm_kwargs,
             )
             if inspect.isawaitable(response):
                 response = await response
@@ -110,12 +141,17 @@ class MemoryWorker:
         user_id: str,
         messages: List[Dict[str, str]],
         extract_facts: bool = True,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> None:
         """Run background memory extraction tasks after a session or turn."""
         logger.info(f"Starting background memory tasks for session {session_id}")
 
         # Generate session summary
-        summary = await self.summarize_session(messages)
+        summary = await self.summarize_session(
+            messages, base_url=base_url, api_key=api_key, model=model
+        )
         try:
             await self.db.add_session_summary(
                 session_id=session_id,
@@ -131,7 +167,9 @@ class MemoryWorker:
 
         # Extract user facts (skipped when remember_details=False)
         if extract_facts:
-            facts = await self.extract_facts(messages)
+            facts = await self.extract_facts(
+                messages, base_url=base_url, api_key=api_key, model=model
+            )
             for fact in facts:
                 try:
                     fact_text = fact.get("fact_text", "")

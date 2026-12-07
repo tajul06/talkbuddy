@@ -25,6 +25,7 @@ from websockets.exceptions import ConnectionClosed
 from app.core.config import settings
 from app.core.constants import VAD_END, VAD_FRAME_SAMPLES, VAD_START
 from app.core.logging import get_logger
+from app.core.prompts import ResolvedCallSession, resolve_call_session
 from app.pipeline.orchestrator import PipelineOrchestrator
 from app.schemas import ws_messages
 from app.services.llm_service import LLMService
@@ -92,6 +93,8 @@ async def voice_stream(websocket: WebSocket):
     user_id: str = "default_user"
     voice: str = settings.tts.voice
     init_msg: Optional[ws_messages.WsInitMessage] = None
+    resolved: Optional[ResolvedCallSession] = None
+    has_custom_base_url = False
     session: Optional[SessionState] = None
     orchestrator: Optional[PipelineOrchestrator] = None
     audio_sender_task: Optional[asyncio.Task] = None
@@ -129,23 +132,40 @@ async def voice_stream(websocket: WebSocket):
         # Determine user_id (default if not provided)
         user_id = init_msg.user_id or "default_user"
 
-        # Get or create session (incognito sessions stay strictly in memory)
-        if init_msg.incognito:
+        experiments_settings: Dict[str, Any] = {}
+        custom_nsfw_override: Optional[str] = None
+        if db_service and db_service.is_connected:
+            experiments_settings = await db_service.get_experiments_settings()
+            if init_msg.persona_id:
+                custom_nsfw_override = await db_service.get_nsfw_prompt_override(init_msg.persona_id)
+
+        has_custom_base_url = bool((experiments_settings.get("base_url") or "").strip())
+        resolved = resolve_call_session(
+            init_msg.persona_id,
+            experiments_settings,
+            custom_nsfw_override=custom_nsfw_override,
+            default_base_url=settings.llm.api_url,
+            fallback_system_prompt=init_msg.system_prompt,
+            incognito=init_msg.incognito,
+            remember_details=init_msg.remember_details,
+        )
+
+        # Get or create session (ephemeral / incognito sessions stay strictly in memory)
+        if not resolved.save_transcript:
             session = SessionState(
                 session_id=init_msg.session_id or str(uuid.uuid4()),
-                system_prompt=init_msg.system_prompt,
+                system_prompt=resolved.system_prompt,
                 user_id=user_id,
             )
         else:
             session = session_service.get_or_create(
                 init_msg.session_id,
-                system_prompt=init_msg.system_prompt,
+                system_prompt=resolved.system_prompt,
                 user_id=user_id,
                 persist=False,
             )
-            if init_msg.system_prompt:
-                session.system_prompt = init_msg.system_prompt
-                session.history[0] = ChatMessage(role="system", content=init_msg.system_prompt)
+            session.system_prompt = resolved.system_prompt
+            session.history[0] = ChatMessage(role="system", content=resolved.system_prompt)
 
             if db_service and db_service.is_connected:
                 await db_service.create_session(
@@ -207,7 +227,7 @@ async def voice_stream(websocket: WebSocket):
 
         def on_transcript(text: str):
             session.add_message("user", text)
-            if not init_msg.incognito and db_service and db_service.is_connected:
+            if resolved.save_transcript and db_service and db_service.is_connected:
                 _track_db_task(db_service.add_message(session_id, "user", text))
             if not closing:
                 asyncio.create_task(_safe_send_json(ws_messages.make_transcript(text)))
@@ -225,13 +245,19 @@ async def voice_stream(websocket: WebSocket):
             if not closing:
                 asyncio.create_task(_safe_send_json(ws_messages.make_interrupted()))
 
-        if not init_msg.incognito and memory_service is not None:
+        if resolved.save_transcript and memory_service is not None:
             history_provider = lambda: session.get_context(
                 memory_service=memory_service,
-                include_long_term_facts=init_msg.remember_details,
+                include_long_term_facts=resolved.write_memory,
             )
         else:
             history_provider = lambda: session.get_context()
+
+        orchestrator_llm_kwargs: Dict[str, Any] = {}
+        if has_custom_base_url or resolved.model is not None:
+            orchestrator_llm_kwargs["llm_base_url"] = resolved.base_url
+            orchestrator_llm_kwargs["llm_api_key"] = resolved.api_key
+            orchestrator_llm_kwargs["llm_model"] = resolved.model
 
         orchestrator = PipelineOrchestrator(
             vad=vad_service,
@@ -247,6 +273,7 @@ async def voice_stream(websocket: WebSocket):
             tts_speed=init_msg.tts_speed,
             vad_min_silence_ms=init_msg.vad_min_silence_ms,
             allow_barge_in=init_msg.allow_barge_in,
+            **orchestrator_llm_kwargs,
         )
 
         # Start audio sender coroutine
@@ -262,7 +289,7 @@ async def voice_stream(websocket: WebSocket):
                             speaking_turns_pending -= 1
                         if full_reply:
                             session.add_message("assistant", full_reply)
-                            if not init_msg.incognito and db_service and db_service.is_connected:
+                            if resolved.save_transcript and db_service and db_service.is_connected:
                                 _track_db_task(db_service.add_message(session_id, "assistant", full_reply))
                             await _safe_send_json(ws_messages.make_turn_end())
                         if speaking_turns_pending == 0 and deferred_listening:
@@ -366,7 +393,7 @@ async def voice_stream(websocket: WebSocket):
                 if pending_db_tasks:
                     await asyncio.gather(*list(pending_db_tasks), return_exceptions=True)
 
-                if init_msg is not None and not init_msg.incognito and session is not None:
+                if resolved is not None and resolved.save_transcript and session is not None:
                     if db_service and db_service.is_connected:
                         await db_service.end_session(session_id)
                     if memory_worker:
@@ -375,11 +402,17 @@ async def voice_stream(websocket: WebSocket):
                             for m in session.history[1:]
                         ]
                         if history_dicts:
+                            memory_llm_kwargs: Dict[str, Any] = {}
+                            if has_custom_base_url or resolved.general_model is not None:
+                                memory_llm_kwargs["base_url"] = resolved.base_url
+                                memory_llm_kwargs["api_key"] = resolved.api_key
+                                memory_llm_kwargs["model"] = resolved.general_model
                             await memory_worker.run_memory_tasks(
                                 session_id,
                                 user_id,
                                 history_dicts,
-                                extract_facts=init_msg.remember_details,
+                                extract_facts=resolved.write_memory,
+                                **memory_llm_kwargs,
                             )
             except Exception as e:
                 logger.error(f"Error during WebSocket session {session_id} cleanup: {e}")

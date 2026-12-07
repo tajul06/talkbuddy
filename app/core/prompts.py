@@ -3,7 +3,8 @@ TalkBuddy — Persona system prompt registry and OpenAI base URL normalization.
 Single source of truth for all default and nsfw persona prompts.
 """
 
-from typing import Dict, Optional
+from dataclasses import dataclass
+from typing import Any, Dict, Optional
 
 VOICE_DELIVERY_RULES = """
 Voice call rules:
@@ -113,3 +114,63 @@ def get_persona_prompt(
 
     default_persona = PERSONA_PROMPTS["maya"]
     return default_persona.get(normalized_mode, default_persona["default"])
+
+
+@dataclass
+class ResolvedCallSession:
+    """Resolved per-call configuration derived from persona, experiments settings, and privacy flags."""
+
+    base_url: str
+    api_key: str
+    model: Optional[str]
+    system_prompt: str
+    save_transcript: bool
+    write_memory: bool
+    general_model: Optional[str]
+
+
+def resolve_call_session(
+    persona_id: Optional[str],
+    experiments_settings: Dict[str, Any],
+    *,
+    custom_nsfw_override: Optional[str] = None,
+    default_base_url: str = "",
+    fallback_system_prompt: Optional[str] = None,
+    incognito: bool = False,
+    remember_details: bool = True,
+) -> ResolvedCallSession:
+    """Resolve effective LLM routing, system prompt, and persistence flags for a voice call."""
+    nsfw_active = bool(experiments_settings.get("nsfw_enabled", False))
+    base_url = normalize_openai_base_url(experiments_settings.get("base_url") or default_base_url)
+    api_key = (experiments_settings.get("api_key") or "").strip() or "local"
+    general_model = (experiments_settings.get("model") or "").strip() or None
+    nsfw_model = (experiments_settings.get("nsfw_model_override") or "").strip() or None
+    model = nsfw_model if (nsfw_active and nsfw_model) else general_model
+
+    system_prompt = get_persona_prompt(
+        persona_id,
+        mode="nsfw" if nsfw_active else "default",
+        custom_nsfw_override=custom_nsfw_override if nsfw_active else None,
+        fallback=fallback_system_prompt,
+    )
+
+    save_transcript = (
+        False
+        if (incognito or (nsfw_active and experiments_settings.get("ephemeral_no_history", True)))
+        else True
+    )
+    write_memory = (
+        False
+        if (incognito or (nsfw_active and experiments_settings.get("pause_memory_writes", True)))
+        else bool(remember_details)
+    )
+
+    return ResolvedCallSession(
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        system_prompt=system_prompt,
+        save_transcript=save_transcript,
+        write_memory=write_memory,
+        general_model=general_model,
+    )
