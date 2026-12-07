@@ -26,6 +26,7 @@ DEFAULT_EXPERIMENTS_SETTINGS: Dict[str, Any] = {
     "nsfw_model_override": "",
     "ephemeral_no_history": True,
     "pause_memory_writes": True,
+    "stt_engine": "whisper",
 }
 
 

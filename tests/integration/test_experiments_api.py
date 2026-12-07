@@ -37,6 +37,19 @@ class _StubLLMService:
         pass
 
 
+class _StubSTTManager:
+    def __init__(self, *args, initial_engine: str = "whisper", **kwargs):
+        self.is_loaded = True
+        self.engine = initial_engine
+        self.set_engine = AsyncMock(return_value=(True, 42))
+
+    async def initialize(self) -> int:
+        return 10
+
+    async def shutdown(self) -> None:
+        pass
+
+
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     """Create a TestClient backed by a temporary SQLite database and stubbed AI models."""
@@ -46,6 +59,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(app_main, "VADService", _StubSyncService)
     monkeypatch.setattr(app_main, "STTService", _StubSyncService)
     monkeypatch.setattr(app_main, "WhisperCppService", _StubSyncService)
+    monkeypatch.setattr(app_main, "STTManager", _StubSTTManager)
     monkeypatch.setattr(app_main, "LLMService", _StubLLMService)
     monkeypatch.setattr(app_main, "TTSService", _StubSyncService)
 
@@ -111,6 +125,7 @@ def test_settings_experiments_get_and_put(client: TestClient):
     assert initial["base_url"] == ""
     assert initial["nsfw_enabled"] is False
     assert initial["ephemeral_no_history"] is True
+    assert initial["stt_engine"] == "whisper"
 
     put_resp = client.put(
         "/api/settings/experiments",
@@ -284,3 +299,37 @@ def test_prompts_put_blank_prompt_returns_422(client: TestClient):
 
     resp_ws = client.put("/api/prompts/maya/nsfw", json={"prompt": "   \n\t  "})
     assert resp_ws.status_code == 422
+
+
+def test_put_experiments_stt_switches_engine_and_persists(client: TestClient):
+    from app.api import experiments as experiments_api
+
+    resp = client.put("/api/experiments/stt", json={"engine": "parakeet"})
+    assert resp.status_code == 200
+    assert resp.json() == {"engine": "parakeet", "switched": True, "load_ms": 42}
+    experiments_api.stt_service.set_engine.assert_awaited_once_with("parakeet")
+
+    settings_resp = client.get("/api/settings/experiments")
+    assert settings_resp.status_code == 200
+    assert settings_resp.json()["stt_engine"] == "parakeet"
+
+
+def test_put_experiments_stt_invalid_engine_returns_422(client: TestClient):
+    resp = client.put("/api/experiments/stt", json={"engine": "invalid"})
+    assert resp.status_code == 422
+
+
+def test_put_experiments_stt_failure_returns_502_without_persisting(client: TestClient):
+    from app.api import experiments as experiments_api
+
+    experiments_api.stt_service.set_engine = AsyncMock(
+        side_effect=RuntimeError("parakeet load failed")
+    )
+
+    resp = client.put("/api/experiments/stt", json={"engine": "parakeet"})
+    assert resp.status_code == 502
+    assert "parakeet load failed" in resp.json()["detail"]
+
+    settings_resp = client.get("/api/settings/experiments")
+    assert settings_resp.status_code == 200
+    assert settings_resp.json()["stt_engine"] == "whisper"

@@ -13,7 +13,7 @@ from app.core.logging import setup_logging, get_logger
 from app.api import experiments
 from app.api.v1 import health, text_rest, voice_rest, sessions, config, websocket, memories
 from app.services.vad_service import VADService
-from app.services.stt_service import STTService
+from app.services.stt_service import STTEngine, STTManager, STTService
 from app.services.whisper_cpp_service import WhisperCppService
 from app.services.llm_service import LLMService
 from app.services.tts_service import TTSService
@@ -28,7 +28,7 @@ logger = get_logger()
 
 # Global service instances
 vad_service: VADService = None
-stt_service: STTService = None
+stt_service: Optional[STTManager] = None
 llm_service: LLMService = None
 tts_service: TTSService = None
 db_service: Optional[SQLiteService] = None
@@ -51,34 +51,33 @@ async def lifespan(app: FastAPI):
     logger.info(f"LLM server URL: {settings.llm.api_url}")
     logger.info(f"Server listening on {settings.server.host}:{settings.server.port}")
 
+    # Initialize SQLite database service before STT so persisted engine can be loaded
+    db_service = SQLiteService(settings.database)
+    db_service.initialize()
+    initial_stt_engine: STTEngine = "whisper"
+    if db_service.is_connected:
+        logger.info("SQLite database service initialized")
+        await db_service.ensure_user("default_user")
+        exp_settings = await db_service.get_experiments_settings()
+        raw_engine = exp_settings.get("stt_engine", "whisper")
+        if raw_engine in ("whisper", "parakeet"):
+            initial_stt_engine = raw_engine
+
     # Initialize AI services
     logger.info("Initializing AI services...")
 
     vad_service = VADService(settings.vad)
     vad_service.initialize()
 
-    # Choose STT backend
-    if settings.stt.backend == "whisper.cpp":
-        logger.info("Using whisper.cpp STT backend (GPU-accelerated)")
-        stt_service = WhisperCppService(settings.stt)
-        stt_service.initialize()
-    else:
-        logger.info("Using faster-whisper STT backend (CPU)")
-        stt_service = STTService(settings.stt)
-        stt_service.initialize()
+    logger.info(f"Initializing STTManager (engine={initial_stt_engine})...")
+    stt_service = STTManager(settings.stt, initial_engine=initial_stt_engine)
+    await stt_service.initialize()
 
     llm_service = LLMService(settings.llm)
     llm_service.initialize()
 
     tts_service = TTSService(settings.tts)
     tts_service.initialize()
-
-    # Initialize SQLite database service
-    db_service = SQLiteService(settings.database)
-    db_service.initialize()
-    if db_service.is_connected:
-        logger.info("SQLite database service initialized")
-        await db_service.ensure_user("default_user")
 
     # Initialize Memory Service and Worker
     memory_service = MemoryService(
@@ -99,7 +98,7 @@ async def lifespan(app: FastAPI):
     websocket.init_services(vad_service, stt_service, llm_service, tts_service)
     memories.init_services(db_service, memory_service)
     sessions.init_services(db_service)
-    experiments.init_services(db_service)
+    experiments.init_services(db_service, stt_service)
     logger.info("All services initialized successfully")
 
     yield
@@ -112,7 +111,7 @@ async def lifespan(app: FastAPI):
     if vad_service:
         vad_service.shutdown()
     if stt_service:
-        stt_service.shutdown()
+        await stt_service.shutdown()
     if llm_service:
         await llm_service.shutdown()
     if tts_service:

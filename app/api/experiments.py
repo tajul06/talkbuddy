@@ -11,17 +11,23 @@ from pydantic import BaseModel, StrictBool, StrictStr
 
 from app.core.prompts import PERSONA_PROMPTS, get_persona_prompt, normalize_openai_base_url
 from app.services.db_service import SQLiteService
+from app.services.stt_service import STTEngine, STTManager
 
 router = APIRouter()
 
-# Global DB service (injected from main.py)
+# Global services (injected from main.py)
 db_service: Optional[SQLiteService] = None
+stt_service: Optional[STTManager] = None
 
 
-def init_services(db: Optional[SQLiteService]) -> None:
-    """Called by main.py to inject the SQLite database service."""
-    global db_service
+def init_services(
+    db: Optional[SQLiteService],
+    stt: Optional[STTManager] = None,
+) -> None:
+    """Called by main.py to inject the SQLite database and STT manager services."""
+    global db_service, stt_service
     db_service = db
+    stt_service = stt
 
 
 def _require_db() -> SQLiteService:
@@ -29,6 +35,13 @@ def _require_db() -> SQLiteService:
     if db_service is None or not db_service.is_connected:
         raise HTTPException(status_code=503, detail="Database service not initialized")
     return db_service
+
+
+def _require_stt() -> STTManager:
+    """Return the initialized STTManager or raise HTTP 503."""
+    if stt_service is None:
+        raise HTTPException(status_code=503, detail="STT service not initialized")
+    return stt_service
 
 
 def _require_persona(persona_id: str) -> Dict[str, str]:
@@ -78,6 +91,17 @@ class ExperimentsSettingsUpdate(BaseModel):
     nsfw_model_override: Optional[StrictStr] = None
     ephemeral_no_history: Optional[StrictBool] = None
     pause_memory_writes: Optional[StrictBool] = None
+    stt_engine: Optional[STTEngine] = None
+
+
+class STTEngineUpdateRequest(BaseModel):
+    engine: STTEngine
+
+
+class STTEngineResponse(BaseModel):
+    engine: STTEngine
+    switched: bool
+    load_ms: int
 
 
 @router.get("/settings/experiments", summary="Get experiments settings")
@@ -94,6 +118,30 @@ async def save_experiments_settings(
     """Persist partial or full experiments settings updates."""
     db = _require_db()
     return await db.save_experiments_settings(payload.model_dump(exclude_unset=True))
+
+
+@router.put(
+    "/experiments/stt",
+    response_model=STTEngineResponse,
+    summary="Switch active STT engine",
+)
+async def switch_stt_engine(payload: STTEngineUpdateRequest) -> STTEngineResponse:
+    """Switch the active STT engine and persist the choice on success."""
+    db = _require_db()
+    stt = _require_stt()
+    try:
+        switched, load_ms = await stt.set_engine(payload.engine)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to switch STT engine: {exc}",
+        ) from exc
+    await db.save_experiments_settings({"stt_engine": payload.engine})
+    return STTEngineResponse(
+        engine=payload.engine,
+        switched=switched,
+        load_ms=load_ms,
+    )
 
 
 @router.post("/llm/models", summary="List models from an OpenAI-compatible endpoint")
