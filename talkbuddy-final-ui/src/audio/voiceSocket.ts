@@ -97,6 +97,7 @@ export class VoiceCallSession {
   private sessionReady = false;
   private muted = false;
   private disposed = false;
+  private connectGeneration = 0;
 
   constructor(callbacks: VoiceCallCallbacks = {}) {
     this.callbacks = callbacks;
@@ -112,6 +113,7 @@ export class VoiceCallSession {
 
   async connect(initOptions: VoiceCallInitOptions = {}): Promise<void> {
     this.disconnect();
+    const gen = ++this.connectGeneration;
     this.disposed = false;
     this.sessionReady = false;
     this.muted = Boolean(initOptions.muted);
@@ -128,8 +130,8 @@ export class VoiceCallSession {
       onClose: initOptions.onClose ?? this.callbacks.onClose,
     };
 
-    await this.setupPlaybackAudio(initOptions.selectedSpeakerId);
-    if (this.disposed) return;
+    await this.setupPlaybackAudio(gen, initOptions.selectedSpeakerId);
+    if (gen !== this.connectGeneration || this.disposed) return;
 
     const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${wsProtocol}//${window.location.host}/api/v1/voice/stream`;
@@ -138,7 +140,7 @@ export class VoiceCallSession {
     this.ws = ws;
 
     ws.onopen = () => {
-      if (this.disposed || this.ws !== ws) return;
+      if (gen !== this.connectGeneration || this.disposed || this.ws !== ws) return;
 
       const initPayload: Record<string, unknown> = {
         type: 'init',
@@ -166,7 +168,7 @@ export class VoiceCallSession {
     };
 
     ws.onmessage = async (event: MessageEvent) => {
-      if (this.disposed || this.ws !== ws) return;
+      if (gen !== this.connectGeneration || this.disposed || this.ws !== ws) return;
 
       if (event.data instanceof ArrayBuffer) {
         this.handleIncomingAudio(event.data);
@@ -175,7 +177,7 @@ export class VoiceCallSession {
 
       if (event.data instanceof Blob) {
         const buf = await event.data.arrayBuffer();
-        if (!this.disposed && this.ws === ws) {
+        if (gen === this.connectGeneration && !this.disposed && this.ws === ws) {
           this.handleIncomingAudio(buf);
         }
         return;
@@ -187,7 +189,7 @@ export class VoiceCallSession {
     };
 
     ws.onerror = () => {
-      if (this.disposed || this.ws !== ws) return;
+      if (gen !== this.connectGeneration || this.disposed || this.ws !== ws) return;
       this.callbacks.onError?.(new Error('WebSocket connection error'));
     };
 
@@ -197,12 +199,13 @@ export class VoiceCallSession {
       this.sessionReady = false;
       this.stopMicCapture();
       this.stopScheduledPlayback();
-      if (!this.disposed) {
+      if (gen === this.connectGeneration && !this.disposed) {
         this.callbacks.onClose?.(event);
       }
     };
 
-    await this.setupMicCapture(initOptions.selectedMicId);
+    await this.setupMicCapture(gen, initOptions.selectedMicId);
+    if (gen !== this.connectGeneration || this.disposed) return;
   }
 
   setMuted(muted: boolean): void {
@@ -222,6 +225,7 @@ export class VoiceCallSession {
   }
 
   disconnect(): void {
+    this.connectGeneration++;
     this.disposed = true;
     this.sessionReady = false;
 
@@ -245,7 +249,7 @@ export class VoiceCallSession {
     this.stopPlaybackAudio();
   }
 
-  private async setupPlaybackAudio(selectedSpeakerId?: string): Promise<void> {
+  private async setupPlaybackAudio(gen: number, selectedSpeakerId?: string): Promise<void> {
     const AudioCtx = getAudioContextConstructor();
     let ctx: AudioContext;
     try {
@@ -254,7 +258,7 @@ export class VoiceCallSession {
       ctx = new AudioCtx();
     }
 
-    if (this.disposed) {
+    if (gen !== this.connectGeneration || this.disposed) {
       try {
         await ctx.close();
       } catch {
@@ -283,17 +287,32 @@ export class VoiceCallSession {
       }
     }
 
-    if (!this.disposed && ctx.state === 'suspended') {
+    if (gen !== this.connectGeneration || this.disposed) {
+      if (this.playbackCtx === ctx) {
+        this.stopPlaybackAudio();
+      } else {
+        try {
+          await ctx.close();
+        } catch {
+          // Ignore
+        }
+      }
+      return;
+    }
+
+    if (ctx.state === 'suspended') {
       ctx.resume().catch(() => {});
     }
   }
 
-  private async setupMicCapture(selectedMicId?: string): Promise<void> {
+  private async setupMicCapture(gen: number, selectedMicId?: string): Promise<void> {
     if (!navigator.mediaDevices?.getUserMedia) {
+      if (gen !== this.connectGeneration || this.disposed) return;
       this.callbacks.onError?.({
         code: 'MIC_UNAVAILABLE',
         message: 'Microphone access is unavailable in this browser',
       });
+      this.disconnect();
       return;
     }
 
@@ -312,24 +331,29 @@ export class VoiceCallSession {
           : { audio: baseAudioConstraints };
       stream = await navigator.mediaDevices.getUserMedia(constraints);
     } catch (err) {
+      if (gen !== this.connectGeneration || this.disposed) return;
+
       if (selectedMicId && selectedMicId !== 'default') {
         try {
           stream = await navigator.mediaDevices.getUserMedia({ audio: baseAudioConstraints });
         } catch (fallbackErr) {
+          if (gen !== this.connectGeneration || this.disposed) return;
           this.callbacks.onError?.(
             fallbackErr instanceof Error ? fallbackErr : new Error('Microphone permission denied'),
           );
+          this.disconnect();
           return;
         }
       } else {
         this.callbacks.onError?.(
           err instanceof Error ? err : new Error('Microphone permission denied'),
         );
+        this.disconnect();
         return;
       }
     }
 
-    if (this.disposed) {
+    if (gen !== this.connectGeneration || this.disposed) {
       stream.getTracks().forEach((track) => track.stop());
       return;
     }
@@ -342,7 +366,7 @@ export class VoiceCallSession {
       micCtx = new AudioCtx();
     }
 
-    if (this.disposed) {
+    if (gen !== this.connectGeneration || this.disposed) {
       stream.getTracks().forEach((track) => track.stop());
       try {
         await micCtx.close();
@@ -367,7 +391,9 @@ export class VoiceCallSession {
     muteGain.gain.value = 0;
 
     processor.onaudioprocess = (event: AudioProcessingEvent) => {
-      if (this.disposed || this.muted || !this.sessionReady) return;
+      if (gen !== this.connectGeneration || this.disposed || this.muted || !this.sessionReady) {
+        return;
+      }
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
 
       const input = event.inputBuffer.getChannelData(0);
