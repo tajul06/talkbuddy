@@ -80,6 +80,8 @@ export interface ClearHistoryResponse {
   user_id: string;
 }
 
+export type SttEngine = 'whisper' | 'parakeet';
+
 export interface ExperimentsSettings {
   base_url: string;
   api_key: string;
@@ -89,6 +91,13 @@ export interface ExperimentsSettings {
   nsfw_model_override: string;
   ephemeral_no_history: boolean;
   pause_memory_writes: boolean;
+  stt_engine: SttEngine;
+}
+
+export interface SttEngineResponse {
+  engine: SttEngine;
+  switched: boolean;
+  load_ms: number;
 }
 
 export interface PromptBundle {
@@ -284,5 +293,12 @@ export function saveNsfwPromptOverride(
 export function resetNsfwPromptOverride(personaId: string): Promise<PromptBundle> {
   return requestApiJson<PromptBundle>(`/prompts/${encodeURIComponent(personaId)}/nsfw`, {
     method: 'DELETE',
+  });
+}
+
+export async function setSttEngine(engine: SttEngine): Promise<SttEngineResponse> {
+  return requestApiJson<SttEngineResponse>('/experiments/stt', {
+    method: 'PUT',
+    body: JSON.stringify({ engine }),
   });
 }

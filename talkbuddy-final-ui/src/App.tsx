@@ -32,12 +32,14 @@ import {
   resetNsfwPromptOverride,
   saveExperimentsSettings,
   saveNsfwPromptOverride,
+  setSttEngine,
   testLlmConnection,
   type ExperimentsSettings,
   type LlmTestResponse,
   type MemoryFact,
   type PastSession,
   type PromptBundle,
+  type SttEngine,
 } from './api/client';
 import { VoiceCallSession, type AgentState } from './audio/voiceSocket';
 import { AmbientRoomEngine, playVoicePreview } from './audio/ambientEngine';
@@ -79,6 +81,7 @@ const DEFAULT_EXPERIMENTS: ExperimentsSettings = {
   nsfw_model_override: '',
   ephemeral_no_history: true,
   pause_memory_writes: true,
+  stt_engine: 'whisper',
 };
 
 const ENDPOINT_PRESETS = [
@@ -285,6 +288,9 @@ export default function App() {
   const [promptLoading, setPromptLoading] = useState(false);
   const [promptSaving, setPromptSaving] = useState(false);
   const [promptStatus, setPromptStatus] = useState<string | null>(null);
+  const [sttSwitching, setSttSwitching] = useState(false);
+  const [sttSwitchingTarget, setSttSwitchingTarget] = useState<SttEngine | null>(null);
+  const [sttError, setSttError] = useState<string | null>(null);
   const [callSettingsDirty, setCallSettingsDirty] = useState(false);
   const baseUrlInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -517,6 +523,36 @@ export default function App() {
       await run;
     },
     [],
+  );
+
+  const handleSttEngineChange = useCallback(
+    async (nextEngine: SttEngine) => {
+      if (sttSwitching || nextEngine === experiments.stt_engine) {
+        return;
+      }
+      const prevEngine = experiments.stt_engine;
+      updateLocalExperiments({ stt_engine: nextEngine });
+      setSttSwitching(true);
+      setSttSwitchingTarget(nextEngine);
+      setSttError(null);
+      try {
+        const res = await setSttEngine(nextEngine);
+        persistedExperimentsRef.current = {
+          ...persistedExperimentsRef.current,
+          stt_engine: res.engine,
+        };
+        updateLocalExperiments({ stt_engine: res.engine });
+      } catch (err) {
+        updateLocalExperiments({ stt_engine: prevEngine });
+        setSttError(
+          extractErrorMessage(err, 'Failed to switch speech-to-text engine.'),
+        );
+      } finally {
+        setSttSwitching(false);
+        setSttSwitchingTarget(null);
+      }
+    },
+    [experiments.stt_engine, sttSwitching, updateLocalExperiments],
   );
 
   const loadPrompts = useCallback(async (personaId: string) => {
@@ -3044,6 +3080,73 @@ export default function App() {
                           </div>
                         )}
                       </div>
+                    </div>
+
+                    {/* Subsection C: Speech-to-text engine */}
+                    <div
+                      className="pt-5 border-t space-y-2"
+                      style={{ borderColor: 'var(--border-hairline)' }}
+                    >
+                      <label
+                        className="block text-[12px] font-normal"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        Speech-to-text engine
+                      </label>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(
+                          [
+                            { id: 'whisper', label: 'Whisper' },
+                            { id: 'parakeet', label: 'Parakeet TDT' },
+                          ] as const
+                        ).map((opt) => {
+                          const active = experiments.stt_engine === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              disabled={sttSwitching}
+                              aria-pressed={active}
+                              onClick={() => void handleSttEngineChange(opt.id)}
+                              className="py-2 rounded-[6px] border text-[12px] cursor-pointer disabled:opacity-50"
+                              style={{
+                                backgroundColor: active
+                                  ? 'var(--bg-hover)'
+                                  : 'var(--bg-canvas)',
+                                borderColor: 'var(--border-hairline)',
+                                color: active
+                                  ? 'var(--text-primary)'
+                                  : 'var(--text-muted)',
+                              }}
+                            >
+                              <span className={active ? 'font-medium' : 'font-normal'}>
+                                {opt.label}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <p
+                        className="text-[12px] font-normal"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        {sttSwitching
+                          ? sttSwitchingTarget === 'parakeet'
+                            ? 'Loading Parakeet TDT...'
+                            : 'Loading Whisper...'
+                          : experiments.stt_engine === 'parakeet'
+                            ? 'ONNX int8 · Faster on CPU, English-only'
+                            : 'Default · Multilingual'}
+                      </p>
+                      {sttError && (
+                        <p
+                          role="alert"
+                          className="text-[12px] font-normal"
+                          style={{ color: 'var(--accent)' }}
+                        >
+                          {sttError}
+                        </p>
+                      )}
                     </div>
 
                     {experimentsError && (
