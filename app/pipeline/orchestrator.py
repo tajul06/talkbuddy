@@ -46,6 +46,9 @@ class PipelineOrchestrator:
         on_interrupted: Optional[Callable[[], None]] = None,
         on_vad_event: Optional[Callable[[str, float], None]] = None,
         conversation_history_provider: Optional[Callable[[], List[Dict[str, str]]]] = None,
+        tts_speed: Optional[float] = None,
+        vad_min_silence_ms: Optional[int] = None,
+        allow_barge_in: bool = True,
     ):
         self.vad = vad
         self.stt = stt
@@ -59,6 +62,11 @@ class PipelineOrchestrator:
         self.on_interrupted = on_interrupted
         self.on_vad_event = on_vad_event
         self.conversation_history_provider = conversation_history_provider
+
+        # Per-session overrides
+        self.tts_speed = tts_speed
+        self.vad_min_silence_ms = vad_min_silence_ms
+        self.allow_barge_in = allow_barge_in
 
         # Pipeline state
         self._state = STATE_LISTENING
@@ -104,7 +112,14 @@ class PipelineOrchestrator:
         Args:
             audio_chunk: Float32 numpy array, 512 samples at 16kHz
         """
-        changed, state, prob = self.vad.process_and_detect(audio_chunk)
+        prob = self.vad.process_frame(audio_chunk)
+        changed, state = self.vad.detect_endpoint(
+            prob, min_silence_duration_ms=self.vad_min_silence_ms
+        )
+
+        if self._state == STATE_SPEAKING and not self.allow_barge_in:
+            # Barge-in disabled: ignore user speech events while agent is speaking
+            return
 
         if state in (VAD_START, "SPEAKING"):
             # Buffer ongoing speech audio
@@ -165,7 +180,20 @@ class PipelineOrchestrator:
             self.on_transcript(user_text)
 
         # --- Stage 2: LLM streaming → Sentence Chunking → TTS ---
-        messages = conversation_history or (self.conversation_history_provider() if self.conversation_history_provider else [])
+        if conversation_history:
+            messages = conversation_history
+        elif self.conversation_history_provider:
+            import inspect
+            if inspect.iscoroutinefunction(self.conversation_history_provider) or inspect.isawaitable(self.conversation_history_provider):
+                messages = await self.conversation_history_provider()
+            else:
+                res = self.conversation_history_provider()
+                if inspect.isawaitable(res):
+                    messages = await res
+                else:
+                    messages = res
+        else:
+            messages = []
         chunker = SentenceChunker()
         self._set_state(STATE_SPEAKING)
 
@@ -215,8 +243,44 @@ class PipelineOrchestrator:
             if not token.is_cancelled():
                 self._set_state(STATE_LISTENING)
 
+    async def speak_text(self, text: str, voice: Optional[str] = None) -> None:
+        """
+        Synthesize and stream an arbitrary text utterance (e.g. server-initiated
+        opening greeting) into the audio output queue, respecting barge-in
+        cancellation.
+
+        Args:
+            text: Text to speak
+            voice: Optional Kokoro voice override for this utterance
+        """
+        if not text or not text.strip():
+            return
+
+        token = self._coordinator.get_current_token()
+        chunker = SentenceChunker()
+        self._set_state(STATE_SPEAKING)
+
+        if self.on_llm_chunk:
+            self.on_llm_chunk(text)
+
+        try:
+            sentences = chunker.add_token(text) + chunker.flush()
+            for sentence in sentences:
+                if token.is_cancelled():
+                    break
+                await self._synthesize_and_enqueue(sentence, token, voice=voice)
+        except Exception as e:
+            logger.error(f"speak_text pipeline error: {e}")
+        finally:
+            await self._audio_out_queue.put(None)
+            if not token.is_cancelled():
+                self._set_state(STATE_LISTENING)
+
     async def _synthesize_and_enqueue(
-        self, sentence: str, token: CancellationToken
+        self,
+        sentence: str,
+        token: CancellationToken,
+        voice: Optional[str] = None,
     ) -> None:
         """
         Synthesize a sentence to audio and place it in the output queue.
@@ -224,11 +288,15 @@ class PipelineOrchestrator:
         Args:
             sentence: Text sentence to synthesize
             token: Cancellation token to abort early
+            voice: Optional voice ID override
         """
         if token.is_cancelled():
             return
         try:
-            audio = await self.tts.synthesize(sentence)
+            kwargs = {"speed": self.tts_speed}
+            if voice is not None:
+                kwargs["voice"] = voice
+            audio = await self.tts.synthesize(sentence, **kwargs)
             if not token.is_cancelled() and len(audio) > 0:
                 await self._audio_out_queue.put(audio)
         except Exception as e:

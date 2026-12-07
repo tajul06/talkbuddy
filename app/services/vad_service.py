@@ -3,7 +3,7 @@ TalkBuddy — Silero VAD v5 state machine for speech detection.
 Processes 512-sample (32ms) frames and detects speech start/end boundaries.
 """
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 import torch
@@ -74,18 +74,29 @@ class VADService:
         speech_prob = self._model(tensor, 16000).item()
         return speech_prob
 
-    def detect_endpoint(self, speech_prob: float) -> Tuple[bool, str]:
+    def detect_endpoint(
+        self,
+        speech_prob: float,
+        min_silence_duration_ms: Optional[int] = None,
+    ) -> Tuple[bool, str]:
         """
         Determine speech state transition using hysteresis logic.
 
         Args:
             speech_prob: Speech probability from process_frame()
+            min_silence_duration_ms: Silence duration override in ms (uses default if None)
 
         Returns:
             Tuple of (state_changed, state_name):
             - state_changed: True if a transition happened (START or END)
             - state_name: VAD_START, VAD_SPEAKING, VAD_END, or VAD_SILENCE
         """
+        silence_threshold_ms = (
+            min_silence_duration_ms
+            if min_silence_duration_ms is not None
+            else self.settings.min_silence_duration_ms
+        )
+
         if speech_prob >= self.settings.threshold:
             # Speech detected — reset silence counter
             self._temp_end_ms = 0
@@ -104,12 +115,12 @@ class VADService:
             if self._triggered:
                 # Accumulate silence during active speech
                 self._temp_end_ms += VAD_FRAME_MS
-                if self._temp_end_ms >= self.settings.min_silence_duration_ms:
+                if self._temp_end_ms >= silence_threshold_ms:
                     # Endpoint reached — speech turn is complete
                     self._triggered = False
                     self._temp_end_ms = 0
                     self._current_speech_ms = 0
-                    logger.debug(f"VAD: Speech END (silence={self.settings.min_silence_duration_ms}ms)")
+                    logger.debug(f"VAD: Speech END (silence={silence_threshold_ms}ms)")
                     return True, VAD_END
                 return False, VAD_SPEAKING
             else:
@@ -117,18 +128,25 @@ class VADService:
                 self._current_speech_ms = 0
                 return False, VAD_SILENCE
 
-    def process_and_detect(self, audio_chunk: np.ndarray) -> Tuple[bool, str, float]:
+    def process_and_detect(
+        self,
+        audio_chunk: np.ndarray,
+        min_silence_duration_ms: Optional[int] = None,
+    ) -> Tuple[bool, str, float]:
         """
         Combined process + detect in one call.
 
         Args:
             audio_chunk: Float32 numpy array, 512 samples at 16kHz
+            min_silence_duration_ms: Silence duration override in ms (uses default if None)
 
         Returns:
             Tuple of (state_changed, state_name, speech_probability)
         """
         prob = self.process_frame(audio_chunk)
-        changed, state = self.detect_endpoint(prob)
+        changed, state = self.detect_endpoint(
+            prob, min_silence_duration_ms=min_silence_duration_ms
+        )
         return changed, state, prob
 
     def shutdown(self) -> None:

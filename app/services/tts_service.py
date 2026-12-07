@@ -40,13 +40,19 @@ class TTSService:
         """Check if the pipeline is loaded."""
         return self._pipeline is not None
 
-    def _synthesize_sync(self, text: str, voice: Optional[str] = None) -> np.ndarray:
+    def _synthesize_sync(
+        self,
+        text: str,
+        voice: Optional[str] = None,
+        speed: Optional[float] = None,
+    ) -> np.ndarray:
         """
         Synchronous synthesis — runs in a worker thread.
 
         Args:
             text: Text to synthesize
             voice: Kokoro voice ID override (uses default if None)
+            speed: Speaking rate multiplier override (uses default if None)
 
         Returns:
             Float32 numpy array at 24kHz
@@ -55,12 +61,13 @@ class TTSService:
             raise RuntimeError("TTSService not initialized. Call initialize() first.")
 
         voice = voice or self.settings.voice
+        resolved_speed = speed if speed is not None else self.settings.speed
         audio_chunks = []
 
         generator = self._pipeline(
             text,
             voice=voice,
-            speed=self.settings.speed,
+            speed=resolved_speed,
             split_pattern=r"\n+",
         )
 
@@ -76,7 +83,12 @@ class TTSService:
         logger.debug(f"TTS synthesized {len(result)/24000:.2f}s audio for: {text[:50]}")
         return result
 
-    async def synthesize(self, text: str, voice: Optional[str] = None) -> np.ndarray:
+    async def synthesize(
+        self,
+        text: str,
+        voice: Optional[str] = None,
+        speed: Optional[float] = None,
+    ) -> np.ndarray:
         """
         Async non-blocking synthesis.
         Dispatches to a dedicated thread pool executor.
@@ -84,6 +96,7 @@ class TTSService:
         Args:
             text: Text to synthesize
             voice: Kokoro voice ID override
+            speed: Speaking rate multiplier override
 
         Returns:
             Float32 numpy array at 24kHz
@@ -95,6 +108,7 @@ class TTSService:
             self._synthesize_sync,
             text,
             voice,
+            speed,
         )
 
     def shutdown(self) -> None:
