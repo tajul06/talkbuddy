@@ -8,9 +8,11 @@ import json
 from typing import AsyncGenerator, Dict, List, Optional
 
 import httpx
+from openai import AsyncOpenAI
 
 from app.core.config import LLMSettings
 from app.core.logging import get_logger
+from app.core.prompts import normalize_openai_base_url
 from app.pipeline.interruption import CancellationToken
 
 logger = get_logger()
@@ -58,16 +60,66 @@ class LLMService:
         except Exception:
             return False
 
+    async def _stream_openai(
+        self,
+        messages: List[Dict[str, str]],
+        cancellation_token: Optional[CancellationToken],
+        base_url: Optional[str],
+        api_key: Optional[str],
+        model: Optional[str],
+    ) -> AsyncGenerator[str, None]:
+        """Stream chat completions using an ephemeral AsyncOpenAI client."""
+        client = AsyncOpenAI(
+            base_url=normalize_openai_base_url(base_url or self.settings.api_url),
+            api_key=api_key or "local",
+            timeout=120.0,
+        )
+        try:
+            stream = await client.chat.completions.create(
+                model=model or "local-model",
+                messages=messages,
+                temperature=self.settings.temperature,
+                top_p=self.settings.top_p,
+                max_tokens=self.settings.max_tokens,
+                stream=True,
+            )
+            async for chunk in stream:
+                if cancellation_token and cancellation_token.is_cancelled():
+                    logger.debug("LLM generation cancelled by barge-in")
+                    break
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta
+                token = getattr(delta, "content", None) or ""
+                if token:
+                    yield token
+        finally:
+            await client.close()
+
     async def generate_stream(
         self,
         messages: List[Dict[str, str]],
         cancellation_token: Optional[CancellationToken] = None,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         """
-        Asynchronously stream tokens from the external llama.cpp server.
-        Parses SSE lines and yields content deltas.
-        Checks cancellation_token after every SSE event for instant barge-in.
+        Asynchronously stream tokens from the external llama.cpp or OpenAI-compatible server.
+        Parses SSE lines (or OpenAI SDK chunks when base_url/model are provided) and yields content deltas.
+        Checks cancellation_token after every event for instant barge-in.
         """
+        if base_url or model:
+            async for token in self._stream_openai(
+                messages=messages,
+                cancellation_token=cancellation_token,
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+            ):
+                yield token
+            return
+
         if not self.is_loaded:
             raise RuntimeError("LLMService not initialized. Call initialize() first.")
 
@@ -129,13 +181,22 @@ class LLMService:
         self,
         messages: List[Dict[str, str]],
         cancellation_token: Optional[CancellationToken] = None,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> str:
         """
         Generate a complete response (non-streaming convenience method).
         Collects all streamed tokens into a single string.
         """
         chunks: List[str] = []
-        async for token in self.generate_stream(messages, cancellation_token):
+        async for token in self.generate_stream(
+            messages,
+            cancellation_token,
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+        ):
             chunks.append(token)
         return "".join(chunks)
 

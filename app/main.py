@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
 from app.core.logging import setup_logging, get_logger
+from app.api import experiments
 from app.api.v1 import health, text_rest, voice_rest, sessions, config, websocket, memories
 from app.services.vad_service import VADService
 from app.services.stt_service import STTService
@@ -98,6 +99,7 @@ async def lifespan(app: FastAPI):
     websocket.init_services(vad_service, stt_service, llm_service, tts_service)
     memories.init_services(db_service, memory_service)
     sessions.init_services(db_service)
+    experiments.init_services(db_service)
     logger.info("All services initialized successfully")
 
     yield
@@ -151,6 +153,7 @@ def create_app() -> FastAPI:
     app.include_router(sessions.router, prefix="/api/v1", tags=["sessions"])
     app.include_router(config.router, prefix="/api/v1", tags=["config"])
     app.include_router(memories.router, prefix="/api/v1", tags=["memories"])
+    app.include_router(experiments.router, prefix="/api", tags=["experiments"])
 
     return app
 

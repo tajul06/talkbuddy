@@ -5,6 +5,8 @@ pydantic
 pydantic-settings
 websockets
 python-multipart
+supabase
+postgrest
 
 # Audio Processing & VAD
 numpy
@@ -27,3 +29,6 @@ loguru
 pytest
 pytest-asyncio
 httpx
+
+# OpenAI-compatible LLM Client
+openai
