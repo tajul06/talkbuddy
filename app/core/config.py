@@ -48,7 +48,10 @@ class LLMSettings(BaseSettings):
     max_tokens: int = Field(default=256, description="Max generated tokens per turn")
     system_prompt: str = Field(
         default="You are TalkBuddy, a friendly and concise real-time voice assistant. "
-                "Keep your answers conversational, natural, and brief (1-3 sentences).",
+                "Keep your answers conversational, natural, and brief (1-3 sentences). "
+                "You have memory of past conversations and user facts. Incorporate what you know "
+                "naturally and subtly when relevant. NEVER robotically announce 'I remember you said...' "
+                "or cite your memory — just use it as if it's part of your ongoing understanding.",
         description="System prompt"
     )
 
@@ -70,6 +73,11 @@ class ServerSettings(BaseSettings):
     cors_origins: list[str] = Field(default=["*"], description="Allowed CORS origins")
 
 
+class DatabaseSettings(BaseSettings):
+    """Local SQLite database settings."""
+    path: str = Field(default="data/talkbuddy.db", description="Path to SQLite database file")
+
+
 class TalkBuddyConfig(BaseSettings):
     """Root configuration for TalkBuddy."""
     model_config = SettingsConfigDict(
@@ -85,6 +93,7 @@ class TalkBuddyConfig(BaseSettings):
     llm: LLMSettings = Field(default_factory=LLMSettings)
     tts: TTSSettings = Field(default_factory=TTSSettings)
     server: ServerSettings = Field(default_factory=ServerSettings)
+    database: DatabaseSettings = Field(default_factory=DatabaseSettings)
 
 
 # Global settings singleton
