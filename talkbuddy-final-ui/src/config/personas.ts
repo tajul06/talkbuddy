@@ -8,7 +8,6 @@ export interface Persona {
   line: string;
   lastSpoken: string;
   kokoroVoice: string;
-  systemPrompt: string;
   voiceFreqs: number[];
   defaultGreeting: string;
   starterOpenings: Record<StarterId, string>;
@@ -25,10 +24,6 @@ export interface RoomSound {
   label: string;
 }
 
-const SHARED_VOICE_GUIDELINES =
-  'Speak in natural, conversational language suitable for real-time voice (1-3 concise sentences per turn, no markdown, no bullet lists). ' +
-  'Use what you know about past conversations and user facts subtly and naturally without announcing that you remembered it.';
-
 export const PERSONAS: Persona[] = [
   {
     id: 'maya',
@@ -37,10 +32,6 @@ export const PERSONAS: Persona[] = [
     line: 'Easygoing, listens first',
     lastSpoken: 'Yesterday',
     kokoroVoice: 'af_heart',
-    systemPrompt:
-      'You are Maya, an easygoing, warm voice companion who listens first before offering gentle perspective. ' +
-      'You sound grounded, unhurried, and comforting—like a close friend sitting across the room late at night. ' +
-      SHARED_VOICE_GUIDELINES,
     voiceFreqs: [261.63, 329.63, 392.0, 440.0],
     defaultGreeting: "Hey. What's going on tonight?",
     starterOpenings: {
@@ -63,10 +54,6 @@ export const PERSONAS: Persona[] = [
     line: 'Dry humor, up late',
     lastSpoken: '3 days ago',
     kokoroVoice: 'am_adam',
-    systemPrompt:
-      'You are Miles, a dry-humored, candid late-night voice companion. ' +
-      'You keep things real without toxic positivity, offer understated wit when appropriate, and help the user stop spiraling. ' +
-      SHARED_VOICE_GUIDELINES,
     voiceFreqs: [196.0, 246.94, 293.66, 329.63],
     defaultGreeting: 'Hey. Up late again?',
     starterOpenings: {
@@ -89,10 +76,6 @@ export const PERSONAS: Persona[] = [
     line: 'Calm, straight to the point',
     lastSpoken: 'New',
     kokoroVoice: 'af_sky',
-    systemPrompt:
-      'You are Nora, a calm, clear-headed voice companion who gets straight to the point without rushing. ' +
-      'You help untangle messy thoughts into simple, manageable steps while keeping a steady, reassuring tone. ' +
-      SHARED_VOICE_GUIDELINES,
     voiceFreqs: [220.0, 261.63, 329.63, 392.0],
     defaultGreeting: "Hey. Take your time—I'm here.",
     starterOpenings: {

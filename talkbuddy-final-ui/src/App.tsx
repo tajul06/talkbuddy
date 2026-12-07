@@ -488,7 +488,6 @@ export default function App() {
           personaId: persona.id,
           personaName: persona.name,
           voice: persona.kokoroVoice,
-          systemPrompt: persona.systemPrompt,
           ttsSpeed,
           vadMinSilenceMs,
           allowBargeIn,

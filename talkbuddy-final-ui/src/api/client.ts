@@ -1,4 +1,5 @@
 const API_BASE = '/api/v1';
+const API_ROOT = '/api';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -79,13 +80,37 @@ export interface ClearHistoryResponse {
   user_id: string;
 }
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+export interface ExperimentsSettings {
+  base_url: string;
+  api_key: string;
+  model: string;
+  nsfw_enabled: boolean;
+  nsfw_confirmed: boolean;
+  nsfw_model_override: string;
+  ephemeral_no_history: boolean;
+  pause_memory_writes: boolean;
+}
+
+export interface PromptBundle {
+  default_prompt: string;
+  nsfw_default_prompt: string;
+  custom_nsfw_override: string | null;
+  active_nsfw_prompt: string;
+}
+
+export interface LlmTestResponse {
+  ok: boolean;
+  ttft_ms: number | null;
+  error: string | null;
+}
+
+async function requestWithBase<T>(base: string, path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body !== undefined && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const response = await fetch(`${API_BASE}${path}`, {
+  const response = await fetch(`${base}${path}`, {
     ...init,
     headers,
   });
@@ -116,6 +141,14 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   return parsed as T;
+}
+
+function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  return requestWithBase<T>(API_BASE, path, init);
+}
+
+function requestApiJson<T>(path: string, init?: RequestInit): Promise<T> {
+  return requestWithBase<T>(API_ROOT, path, init);
 }
 
 export const apiClient = {
@@ -188,3 +221,68 @@ export const apiClient = {
     });
   },
 };
+
+export function getExperimentsSettings(): Promise<ExperimentsSettings> {
+  return requestApiJson<ExperimentsSettings>('/settings/experiments');
+}
+
+export function saveExperimentsSettings(
+  settings: Partial<ExperimentsSettings>,
+): Promise<ExperimentsSettings> {
+  return requestApiJson<ExperimentsSettings>('/settings/experiments', {
+    method: 'PUT',
+    body: JSON.stringify(settings),
+  });
+}
+
+export async function fetchLlmModels(baseUrl: string, apiKey?: string): Promise<string[]> {
+  const payload: { base_url: string; api_key?: string } = { base_url: baseUrl };
+  if (apiKey !== undefined) {
+    payload.api_key = apiKey;
+  }
+  const data = await requestApiJson<{ models: string[] }>('/llm/models', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return data.models;
+}
+
+export function testLlmConnection(
+  baseUrl: string,
+  apiKey?: string,
+  model?: string,
+): Promise<LlmTestResponse> {
+  const payload: { base_url: string; api_key?: string; model?: string } = {
+    base_url: baseUrl,
+  };
+  if (apiKey !== undefined) {
+    payload.api_key = apiKey;
+  }
+  if (model !== undefined) {
+    payload.model = model;
+  }
+  return requestApiJson<LlmTestResponse>('/llm/test', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function getPersonaPrompts(personaId: string): Promise<PromptBundle> {
+  return requestApiJson<PromptBundle>(`/prompts/${encodeURIComponent(personaId)}`);
+}
+
+export function saveNsfwPromptOverride(
+  personaId: string,
+  prompt: string,
+): Promise<PromptBundle> {
+  return requestApiJson<PromptBundle>(`/prompts/${encodeURIComponent(personaId)}/nsfw`, {
+    method: 'PUT',
+    body: JSON.stringify({ prompt }),
+  });
+}
+
+export function resetNsfwPromptOverride(personaId: string): Promise<PromptBundle> {
+  return requestApiJson<PromptBundle>(`/prompts/${encodeURIComponent(personaId)}/nsfw`, {
+    method: 'DELETE',
+  });
+}
