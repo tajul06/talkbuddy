@@ -5,9 +5,9 @@ TalkBuddy — Experiments settings, OpenAI-compatible LLM proxy, and persona pro
 import time
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, HTTPException
 from openai import AsyncOpenAI
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool, StrictStr
 
 from app.core.prompts import PERSONA_PROMPTS, get_persona_prompt, normalize_openai_base_url
 from app.services.db_service import SQLiteService
@@ -26,7 +26,7 @@ def init_services(db: Optional[SQLiteService]) -> None:
 
 def _require_db() -> SQLiteService:
     """Return the initialized SQLiteService or raise HTTP 503."""
-    if db_service is None:
+    if db_service is None or not db_service.is_connected:
         raise HTTPException(status_code=503, detail="Database service not initialized")
     return db_service
 
@@ -69,6 +69,17 @@ class PromptOverrideRequest(BaseModel):
     prompt: str
 
 
+class ExperimentsSettingsUpdate(BaseModel):
+    base_url: Optional[StrictStr] = None
+    api_key: Optional[StrictStr] = None
+    model: Optional[StrictStr] = None
+    nsfw_enabled: Optional[StrictBool] = None
+    nsfw_confirmed: Optional[StrictBool] = None
+    nsfw_model_override: Optional[StrictStr] = None
+    ephemeral_no_history: Optional[StrictBool] = None
+    pause_memory_writes: Optional[StrictBool] = None
+
+
 @router.get("/settings/experiments", summary="Get experiments settings")
 async def get_experiments_settings() -> Dict[str, Any]:
     """Return persisted experiments settings merged over defaults."""
@@ -78,11 +89,11 @@ async def get_experiments_settings() -> Dict[str, Any]:
 
 @router.put("/settings/experiments", summary="Update experiments settings")
 async def save_experiments_settings(
-    updates: Dict[str, Any] = Body(...),
+    payload: ExperimentsSettingsUpdate,
 ) -> Dict[str, Any]:
     """Persist partial or full experiments settings updates."""
     db = _require_db()
-    return await db.save_experiments_settings(updates)
+    return await db.save_experiments_settings(payload.model_dump(exclude_unset=True))
 
 
 @router.post("/llm/models", summary="List models from an OpenAI-compatible endpoint")
@@ -94,7 +105,7 @@ async def list_llm_models(request: LLMModelsRequest) -> Dict[str, List[str]]:
 
     client = AsyncOpenAI(
         base_url=normalized,
-        api_key=request.api_key or "local",
+        api_key=(request.api_key or "").strip() or "local",
         timeout=10.0,
     )
     try:
@@ -115,13 +126,13 @@ async def test_llm_connection(request: LLMTestRequest) -> Dict[str, Any]:
 
     client = AsyncOpenAI(
         base_url=normalized,
-        api_key=request.api_key or "local",
+        api_key=(request.api_key or "").strip() or "local",
         timeout=10.0,
     )
     start = time.perf_counter()
     try:
         stream = await client.chat.completions.create(
-            model=request.model or "local-model",
+            model=(request.model or "").strip() or "local-model",
             messages=[{"role": "user", "content": "Say hi"}],
             max_tokens=1,
             stream=True,
@@ -153,6 +164,8 @@ async def put_persona_nsfw_override(
 ) -> Dict[str, Optional[str]]:
     """Persist a custom adult prompt override for a persona."""
     _require_persona(persona_id)
+    if not request.prompt.strip():
+        raise HTTPException(status_code=422, detail="Prompt must not be empty")
     db = _require_db()
     await db.save_nsfw_prompt_override(persona_id, request.prompt)
     return await _build_prompt_bundle(persona_id, db)

@@ -334,6 +334,11 @@ export default function App() {
   const inCallRef = useRef(false);
   const streamingReplyRef = useRef('');
   const refreshTimerRef = useRef<number | null>(null);
+  const restartTimerRef = useRef<number | null>(null);
+  const persistedExperimentsRef = useRef<ExperimentsSettings>(DEFAULT_EXPERIMENTS);
+  const experimentsMutationSeqRef = useRef(0);
+  const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const promptRequestIdRef = useRef(0);
 
   useEffect(() => {
     activePersonaRef.current = activePersona;
@@ -470,36 +475,73 @@ export default function App() {
     }
   }, []);
 
+  const updateLocalExperiments = useCallback(
+    (patch: Partial<ExperimentsSettings>) => {
+      experimentsMutationSeqRef.current += 1;
+      setExperiments((prev) => ({ ...prev, ...patch }));
+    },
+    [],
+  );
+
   const persistExperiments = useCallback(
     async (patch: Partial<ExperimentsSettings>, marksCallDirty = false) => {
+      const changed = (
+        Object.keys(patch) as (keyof ExperimentsSettings)[]
+      ).some((key) => persistedExperimentsRef.current[key] !== patch[key]);
+      if (!changed) {
+        return;
+      }
+
+      const requestSeq = ++experimentsMutationSeqRef.current;
       setExperiments((prev) => ({ ...prev, ...patch }));
       setExperimentsError(null);
       if (marksCallDirty && inCallRef.current) {
         setCallSettingsDirty(true);
       }
-      try {
-        const updated = await saveExperimentsSettings(patch);
-        setExperiments({ ...DEFAULT_EXPERIMENTS, ...updated });
-      } catch (err) {
-        setExperimentsError(extractErrorMessage(err, 'Failed to save Experiments settings.'));
-      }
+
+      const run = persistQueueRef.current.then(async () => {
+        try {
+          const updated = await saveExperimentsSettings(patch);
+          const merged = { ...DEFAULT_EXPERIMENTS, ...updated };
+          persistedExperimentsRef.current = merged;
+          if (experimentsMutationSeqRef.current === requestSeq) {
+            setExperiments(merged);
+          }
+        } catch (err) {
+          setExperimentsError(
+            extractErrorMessage(err, 'Failed to save Experiments settings.'),
+          );
+        }
+      });
+      persistQueueRef.current = run;
+      await run;
     },
     [],
   );
 
   const loadPrompts = useCallback(async (personaId: string) => {
+    const requestId = ++promptRequestIdRef.current;
     setPromptLoading(true);
     setPromptStatus(null);
     try {
       const bundle = await getPersonaPrompts(personaId);
+      if (promptRequestIdRef.current !== requestId) return;
       setPromptBundle(bundle);
       setPromptDraft(bundle.active_nsfw_prompt);
     } catch (err) {
+      if (promptRequestIdRef.current !== requestId) return;
       setPromptStatus(extractErrorMessage(err, 'Failed to load prompt.'));
     } finally {
-      setPromptLoading(false);
+      if (promptRequestIdRef.current === requestId) {
+        setPromptLoading(false);
+      }
     }
   }, []);
+
+  useEffect(() => {
+    setTestResult(null);
+    setTestError(null);
+  }, [experiments.base_url, experiments.model, experiments.api_key]);
 
   useEffect(() => {
     if (!settingsOpen) return;
@@ -510,6 +552,8 @@ export default function App() {
         const data = await getExperimentsSettings();
         if (cancelled) return;
         const merged = { ...DEFAULT_EXPERIMENTS, ...data };
+        persistedExperimentsRef.current = merged;
+        experimentsMutationSeqRef.current += 1;
         setExperiments(merged);
         setExperimentsError(null);
         if (merged.base_url) {
@@ -559,6 +603,10 @@ export default function App() {
       if (stopPreviewRef.current) stopPreviewRef.current();
       if (refreshTimerRef.current !== null) {
         window.clearTimeout(refreshTimerRef.current);
+      }
+      if (restartTimerRef.current !== null) {
+        window.clearTimeout(restartTimerRef.current);
+        restartTimerRef.current = null;
       }
       voiceSessionRef.current?.disconnect();
     };
@@ -730,6 +778,10 @@ export default function App() {
   );
 
   const endCall = useCallback(() => {
+    if (restartTimerRef.current !== null) {
+      window.clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
     inCallRef.current = false;
     voiceSessionRef.current?.disconnect();
     sessionIdRef.current = null;
@@ -758,7 +810,8 @@ export default function App() {
     const persona = activePersonaRef.current;
     endCall();
     setCallSettingsDirty(false);
-    window.setTimeout(() => {
+    restartTimerRef.current = window.setTimeout(() => {
+      restartTimerRef.current = null;
       void startCall(persona);
     }, 150);
   }, [endCall, startCall]);
@@ -2414,7 +2467,7 @@ export default function App() {
                                 onClick={() => {
                                   if (preset.id === 'custom') {
                                     if (isPresetUrl) {
-                                      setExperiments((prev) => ({ ...prev, base_url: '' }));
+                                      updateLocalExperiments({ base_url: '' });
                                     }
                                     baseUrlInputRef.current?.focus();
                                     return;
@@ -2455,12 +2508,12 @@ export default function App() {
                           value={experiments.base_url}
                           onChange={(e) => {
                             const val = e.target.value;
-                            setExperiments((prev) => ({ ...prev, base_url: val }));
+                            updateLocalExperiments({ base_url: val });
                           }}
                           onBlur={() => {
                             const normalized = normalizeBaseUrl(experiments.base_url);
                             if (normalized !== experiments.base_url) {
-                              setExperiments((prev) => ({ ...prev, base_url: normalized }));
+                              updateLocalExperiments({ base_url: normalized });
                             }
                             void persistExperiments({ base_url: normalized }, true);
                             if (normalized) {
@@ -2562,7 +2615,7 @@ export default function App() {
                           value={experiments.model}
                           onChange={(e) => {
                             const val = e.target.value;
-                            setExperiments((prev) => ({ ...prev, model: val }));
+                            updateLocalExperiments({ model: val });
                           }}
                           onBlur={() => {
                             void persistExperiments(
@@ -2600,7 +2653,7 @@ export default function App() {
                           value={experiments.api_key}
                           onChange={(e) => {
                             const val = e.target.value;
-                            setExperiments((prev) => ({ ...prev, api_key: val }));
+                            updateLocalExperiments({ api_key: val });
                           }}
                           onBlur={() => {
                             void persistExperiments({ api_key: experiments.api_key }, true);
@@ -2784,10 +2837,9 @@ export default function App() {
                           value={experiments.nsfw_model_override}
                           onChange={(e) => {
                             const val = e.target.value;
-                            setExperiments((prev) => ({
-                              ...prev,
+                            updateLocalExperiments({
                               nsfw_model_override: val,
-                            }));
+                            });
                           }}
                           onBlur={() => {
                             void persistExperiments(

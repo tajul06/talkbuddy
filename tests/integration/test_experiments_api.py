@@ -268,3 +268,19 @@ async def test_llm_service_dynamic_openai_stream_and_cancellation(monkeypatch):
 
     assert collected == ["First"]
     mock_client.close.assert_awaited_once()
+
+
+def test_settings_experiments_validation_rejects_invalid_types(client: TestClient):
+    resp_num = client.put("/api/settings/experiments", json={"base_url": 123})
+    assert resp_num.status_code == 422
+
+    resp_bool = client.put("/api/settings/experiments", json={"nsfw_enabled": "false"})
+    assert resp_bool.status_code == 422
+
+
+def test_prompts_put_blank_prompt_returns_422(client: TestClient):
+    resp_empty = client.put("/api/prompts/maya/nsfw", json={"prompt": ""})
+    assert resp_empty.status_code == 422
+
+    resp_ws = client.put("/api/prompts/maya/nsfw", json={"prompt": "   \n\t  "})
+    assert resp_ws.status_code == 422

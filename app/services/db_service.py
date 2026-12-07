@@ -749,15 +749,48 @@ class SQLiteService:
         return merged
 
     async def save_experiments_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
-        """Merge known experiments settings updates, normalize base_url, and persist."""
-        merged = await self.get_experiments_settings()
-        if updates:
-            for key, value in updates.items():
-                if key in DEFAULT_EXPERIMENTS_SETTINGS:
-                    merged[key] = value
-        merged["base_url"] = normalize_openai_base_url(merged.get("base_url"))
-        await self.set_setting("experiments", json.dumps(merged))
-        return merged
+        """Merge known experiments settings updates, normalize base_url, and persist atomically."""
+        if not self.is_connected:
+            merged = DEFAULT_EXPERIMENTS_SETTINGS.copy()
+            if updates:
+                for key, value in updates.items():
+                    if key in DEFAULT_EXPERIMENTS_SETTINGS:
+                        merged[key] = value
+            merged["base_url"] = normalize_openai_base_url(merged.get("base_url"))
+            return merged
+
+        def _op(conn: sqlite3.Connection) -> Dict[str, Any]:
+            merged = DEFAULT_EXPERIMENTS_SETTINGS.copy()
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = ?",
+                ("experiments",),
+            ).fetchone()
+            raw = row["value"] if row is not None else None
+            if raw:
+                parsed = _from_json(raw)
+                if isinstance(parsed, dict):
+                    for key, value in parsed.items():
+                        if key in DEFAULT_EXPERIMENTS_SETTINGS:
+                            merged[key] = value
+            if updates:
+                for key, value in updates.items():
+                    if key in DEFAULT_EXPERIMENTS_SETTINGS:
+                        merged[key] = value
+            merged["base_url"] = normalize_openai_base_url(merged.get("base_url"))
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                ("experiments", json.dumps(merged), time.time()),
+            )
+            conn.commit()
+            return merged
+
+        return await self._run(_op)
 
     async def get_nsfw_prompt_override(self, persona_id: str) -> Optional[str]:
         """Get custom NSFW prompt override for a persona."""

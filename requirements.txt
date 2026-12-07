@@ -5,8 +5,6 @@ pydantic
 pydantic-settings
 websockets
 python-multipart
-supabase
-postgrest
 
 # Audio Processing & VAD
 numpy

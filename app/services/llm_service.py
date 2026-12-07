@@ -71,12 +71,12 @@ class LLMService:
         """Stream chat completions using an ephemeral AsyncOpenAI client."""
         client = AsyncOpenAI(
             base_url=normalize_openai_base_url(base_url or self.settings.api_url),
-            api_key=api_key or "local",
+            api_key=(api_key or "").strip() or "local",
             timeout=120.0,
         )
         try:
             stream = await client.chat.completions.create(
-                model=model or "local-model",
+                model=(model or "").strip() or "local-model",
                 messages=messages,
                 temperature=self.settings.temperature,
                 top_p=self.settings.top_p,
