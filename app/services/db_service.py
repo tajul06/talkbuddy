@@ -12,9 +12,21 @@ from typing import Any, Callable, Dict, List, Optional, TypeVar
 
 from app.core.config import DatabaseSettings
 from app.core.logging import get_logger
+from app.core.prompts import normalize_openai_base_url
 
 logger = get_logger()
 T = TypeVar("T")
+
+DEFAULT_EXPERIMENTS_SETTINGS: Dict[str, Any] = {
+    "base_url": "",
+    "api_key": "",
+    "model": "",
+    "nsfw_enabled": False,
+    "nsfw_confirmed": False,
+    "nsfw_model_override": "",
+    "ephemeral_no_history": True,
+    "pause_memory_writes": True,
+}
 
 
 def _to_json(value: Any) -> str:
@@ -123,6 +135,12 @@ class SQLiteService:
                     mood TEXT,
                     summary_text TEXT NOT NULL,
                     created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, timestamp, id);
@@ -664,6 +682,95 @@ class SQLiteService:
             await self._run(_op)
         except Exception as e:
             logger.error(f"Error clearing history for user {user_id}: {e}")
+
+    async def get_setting(self, key: str) -> Optional[str]:
+        """Get a setting value by key, or None if not present."""
+        if not self.is_connected:
+            return None
+        try:
+            def _op(conn: sqlite3.Connection) -> Optional[str]:
+                row = conn.execute(
+                    "SELECT value FROM settings WHERE key = ?",
+                    (key,),
+                ).fetchone()
+                return row["value"] if row is not None else None
+
+            return await self._run(_op)
+        except Exception as e:
+            logger.error(f"Error fetching setting {key}: {e}")
+            return None
+
+    async def set_setting(self, key: str, value: str) -> None:
+        """Create or update a setting value."""
+        if not self.is_connected:
+            return
+        try:
+            def _op(conn: sqlite3.Connection) -> None:
+                conn.execute(
+                    """
+                    INSERT INTO settings (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (key, value, time.time()),
+                )
+                conn.commit()
+
+            await self._run(_op)
+        except Exception as e:
+            logger.error(f"Error saving setting {key}: {e}")
+
+    async def delete_setting(self, key: str) -> None:
+        """Delete a setting by key."""
+        if not self.is_connected:
+            return
+        try:
+            def _op(conn: sqlite3.Connection) -> None:
+                conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+                conn.commit()
+
+            await self._run(_op)
+        except Exception as e:
+            logger.error(f"Error deleting setting {key}: {e}")
+
+    async def get_experiments_settings(self) -> Dict[str, Any]:
+        """Load persisted experiments settings merged over defaults."""
+        merged = DEFAULT_EXPERIMENTS_SETTINGS.copy()
+        raw = await self.get_setting("experiments")
+        if not raw:
+            return merged
+        parsed = _from_json(raw)
+        if isinstance(parsed, dict):
+            for key, value in parsed.items():
+                if key in DEFAULT_EXPERIMENTS_SETTINGS:
+                    merged[key] = value
+        return merged
+
+    async def save_experiments_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        """Merge known experiments settings updates, normalize base_url, and persist."""
+        merged = await self.get_experiments_settings()
+        if updates:
+            for key, value in updates.items():
+                if key in DEFAULT_EXPERIMENTS_SETTINGS:
+                    merged[key] = value
+        merged["base_url"] = normalize_openai_base_url(merged.get("base_url"))
+        await self.set_setting("experiments", json.dumps(merged))
+        return merged
+
+    async def get_nsfw_prompt_override(self, persona_id: str) -> Optional[str]:
+        """Get custom NSFW prompt override for a persona."""
+        return await self.get_setting(f"nsfw_prompt_{persona_id}")
+
+    async def save_nsfw_prompt_override(self, persona_id: str, prompt: str) -> str:
+        """Persist custom NSFW prompt override for a persona and return it."""
+        await self.set_setting(f"nsfw_prompt_{persona_id}", prompt)
+        return prompt
+
+    async def delete_nsfw_prompt_override(self, persona_id: str) -> None:
+        """Delete custom NSFW prompt override for a persona."""
+        await self.delete_setting(f"nsfw_prompt_{persona_id}")
 
 
 # Transitional alias until remaining modules migrate imports from SupabaseService
