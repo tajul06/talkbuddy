@@ -43,12 +43,13 @@ class WhisperCppService:
         """Check if the client is initialized."""
         return self._client is not None
 
-    async def transcribe(self, audio_data: np.ndarray) -> str:
+    async def transcribe(self, audio_data: np.ndarray, sample_rate: int = 16000) -> str:
         """
         Async transcription via whisper-server HTTP API.
 
         Args:
-            audio_data: Float32 numpy array at 16kHz mono
+            audio_data: Float32 numpy array at target sample_rate mono
+            sample_rate: Audio sample rate in Hz (default 16000)
 
         Returns:
             Transcribed text string
@@ -59,7 +60,7 @@ class WhisperCppService:
         try:
             # Convert numpy array to WAV bytes
             wav_buffer = io.BytesIO()
-            sf.write(wav_buffer, audio_data, 16000, format='WAV', subtype='PCM_16')
+            sf.write(wav_buffer, audio_data, sample_rate, format='WAV', subtype='PCM_16')
             wav_buffer.seek(0)
             wav_bytes = wav_buffer.read()
 
@@ -98,6 +99,17 @@ class WhisperCppService:
         except Exception as e:
             logger.error(f"STT transcription error: {e}")
             raise
+
+    def unload(self) -> None:
+        """Synchronously release HTTP client resources."""
+        if self._client is not None:
+            client = self._client
+            self._client = None
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(client.aclose())
+            except RuntimeError:
+                asyncio.run(client.aclose())
 
     async def shutdown(self) -> None:
         """Release HTTP client resources."""

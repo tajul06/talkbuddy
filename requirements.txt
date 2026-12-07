@@ -16,6 +16,7 @@ onnxruntime
 
 # Speech-to-Text
 faster-whisper
+onnx-asr[cpu,hub]
 
 # Text-to-Speech
 kokoro
