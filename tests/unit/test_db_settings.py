@@ -50,6 +50,7 @@ async def test_get_experiments_settings_returns_defaults_initially(tmp_path):
             "nsfw_model_override": "",
             "ephemeral_no_history": True,
             "pause_memory_writes": True,
+            "stt_engine": "whisper",
         }
         # Mutating returned dict should not mutate DEFAULT_EXPERIMENTS_SETTINGS
         settings["model"] = "mutated"
@@ -87,6 +88,7 @@ async def test_save_experiments_settings_roundtrip_and_url_normalization(tmp_pat
             "nsfw_model_override": "custom-model",
             "ephemeral_no_history": False,
             "pause_memory_writes": False,
+            "stt_engine": "whisper",
         }
         assert "unknown_extra_field" not in saved
 
