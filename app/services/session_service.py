@@ -1,10 +1,13 @@
 """
-TalkBuddy — In-memory session and conversation history manager.
+TalkBuddy — Session and conversation history manager with memory persistence.
+Coordinates short-term memory (recent turns) with persistent long-term memory
+via SQL database and memory service.
 """
 
+import asyncio
 import time
 import uuid
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -12,6 +15,9 @@ from app.core.config import settings
 from app.core.constants import SESSION_MAX_HISTORY, SESSION_TTL_SECONDS
 from app.core.logging import get_logger
 from app.pipeline.interruption import InterruptionCoordinator
+from app.services.db_service import SQLiteService
+from app.services.memory_service import MemoryService
+from app.services.memory_worker import MemoryWorker, handle_session_end
 
 logger = get_logger()
 
@@ -26,11 +32,17 @@ class ChatMessage(BaseModel):
 class SessionState:
     """
     Holds all state for a single conversation session.
-    Includes conversation history and interruption coordinator.
+    Includes conversation history, memory coordinator, and interruption coordinator.
     """
 
-    def __init__(self, session_id: str, system_prompt: Optional[str] = None):
+    def __init__(
+        self,
+        session_id: str,
+        system_prompt: Optional[str] = None,
+        user_id: str = "default_user",
+    ):
         self.session_id = session_id
+        self.user_id = user_id
         self.created_at = time.time()
         self.last_activity = time.time()
         self.system_prompt = system_prompt or settings.llm.system_prompt
@@ -49,32 +61,72 @@ class SessionState:
         if len(self.history) > SESSION_MAX_HISTORY:
             self.history = [self.history[0]] + self.history[-(SESSION_MAX_HISTORY - 1):]
 
-    def get_context(self) -> List[Dict[str, str]]:
-        """Get conversation history as list of dicts for LLM."""
-        return [{"role": m.role, "content": m.content} for m in self.history]
+    async def get_context(self, memory_service: Optional[MemoryService] = None) -> List[Dict[str, str]]:
+        """
+        Get enriched conversation context for LLM.
+
+        If memory_service is provided, assembles:
+        [System prompt] → [Long-term facts] → [Session summaries] → [Recent turns]
+
+        Returns raw history dicts if memory_service is None (backward compatible).
+        """
+        if memory_service is None:
+            return [{"role": m.role, "content": m.content} for m in self.history]
+
+        # Get recent turns (excluding system prompt, which is in memory_service)
+        recent_turns = [
+            {"role": m.role, "content": m.content}
+            for m in self.history[1:]  # Skip the system message
+        ]
+
+        return await memory_service.assemble_prompt(
+            session_id=self.session_id,
+            user_id=self.user_id,
+            recent_turns=recent_turns,
+            new_message=None,
+        )
 
     def is_expired(self) -> bool:
         """Check if session has exceeded TTL idle timeout."""
         return time.time() - self.last_activity > SESSION_TTL_SECONDS
 
+    def get_all_messages(self) -> List[Dict[str, str]]:
+        """Get all messages (for persistence)."""
+        return [{"role": m.role, "content": m.content, "timestamp": m.timestamp} for m in self.history]
+
 
 class SessionService:
     """
-    Manages all conversation sessions in memory.
-    Provides CRUD operations and automatic cleanup of expired sessions.
+    Manages all conversation sessions with database persistence.
+    Provides CRUD operations, automatic TTL cleanup, and memory integration.
     """
 
-    def __init__(self, ttl_seconds: int = SESSION_TTL_SECONDS):
+    def __init__(
+        self,
+        db: Optional[SQLiteService] = None,
+        memory_service: Optional[MemoryService] = None,
+        memory_worker: Optional[MemoryWorker] = None,
+        ttl_seconds: int = SESSION_TTL_SECONDS,
+    ):
         self._sessions: Dict[str, SessionState] = {}
         self.ttl_seconds = ttl_seconds
+        self.db = db
+        self.memory_service = memory_service
+        self.memory_worker = memory_worker
 
-    def create(self, session_id: Optional[str] = None, system_prompt: Optional[str] = None) -> SessionState:
+    def create(
+        self,
+        session_id: Optional[str] = None,
+        system_prompt: Optional[str] = None,
+        user_id: str = "default_user",
+    ) -> SessionState:
         """
         Create a new session.
 
         Args:
             session_id: Optional custom session ID (auto-generated if None)
             system_prompt: Optional custom system prompt
+            user_id: User identifier for memory persistence
 
         Returns:
             The newly created SessionState
@@ -82,58 +134,69 @@ class SessionService:
         self._cleanup_expired()
 
         session_id = session_id or str(uuid.uuid4())
-        session = SessionState(session_id, system_prompt)
+        session = SessionState(session_id, system_prompt, user_id)
         self._sessions[session_id] = session
 
-        logger.debug(f"Created session {session_id}")
+        # Create session in database
+        if self.db:
+            asyncio.create_task(self.db.create_session(session_id, user_id))
+
+        logger.debug(f"Created session {session_id} for user {user_id}")
         return session
 
-    def get_or_create(self, session_id: Optional[str] = None, system_prompt: Optional[str] = None) -> SessionState:
+    def get_or_create(
+        self,
+        session_id: Optional[str] = None,
+        system_prompt: Optional[str] = None,
+        user_id: str = "default_user",
+    ) -> SessionState:
         """
         Get an existing session or create a new one if not found.
-
-        Args:
-            session_id: Session ID to look up (auto-generated if None)
-            system_prompt: System prompt for new session (ignored if session exists)
-
-        Returns:
-            SessionState for the session
         """
         self._cleanup_expired()
 
         if session_id and session_id in self._sessions:
             return self._sessions[session_id]
 
-        return self.create(session_id, system_prompt)
+        return self.create(session_id, system_prompt, user_id)
 
     def get(self, session_id: str) -> Optional[SessionState]:
         """
         Get a session by ID without creating.
-
-        Args:
-            session_id: Session ID to look up
-
-        Returns:
-            SessionState if found, None otherwise
         """
         self._cleanup_expired()
         return self._sessions.get(session_id)
 
     def delete(self, session_id: str) -> bool:
         """
-        Delete a session by ID.
-
-        Args:
-            session_id: Session ID to delete
-
-        Returns:
-            True if session was deleted, False if not found
+        Delete a session by ID and trigger memory consolidation.
         """
-        if session_id in self._sessions:
+        session = self._sessions.get(session_id)
+        if session:
+            # Trigger background memory processing
+            if self.memory_worker and self.db:
+                history_dicts = [
+                    {"role": m.role, "content": m.content}
+                    for m in session.history[1:]
+                ]
+                asyncio.create_task(
+                    handle_session_end(
+                        self.memory_worker,
+                        session_id,
+                        session.user_id,
+                        history_dicts,
+                    )
+                )
+
             del self._sessions[session_id]
             logger.debug(f"Deleted session {session_id}")
             return True
         return False
+
+    def mark_session_ended(self, session_id: str) -> None:
+        """Mark a session as ended in the database."""
+        if self.db:
+            asyncio.create_task(self.db.end_session(session_id))
 
     def count(self) -> int:
         """Get the number of active sessions."""
@@ -146,6 +209,8 @@ class SessionService:
             if session.is_expired()
         ]
         for sid in expired:
+            # Mark as ended before cleanup
+            self.mark_session_ended(sid)
             del self._sessions[sid]
             logger.debug(f"Expired session {sid} removed")
 
@@ -153,6 +218,25 @@ class SessionService:
         """List all active session IDs."""
         self._cleanup_expired()
         return list(self._sessions.keys())
+
+    def sync_session_to_db(self, session: SessionState) -> None:
+        """Sync session messages to the database."""
+        if not self.db:
+            return
+
+        async def _sync():
+            messages = session.get_all_messages()
+            for msg in messages:
+                try:
+                    await self.db.add_message(
+                        session_id=session.session_id,
+                        role=msg["role"],
+                        content=msg["content"]
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to sync message: {e}")
+
+        asyncio.create_task(_sync())
 
 
 # Global session service singleton

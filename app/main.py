@@ -4,26 +4,35 @@ Handles app lifespan, service initialization, CORS, and router registration.
 """
 
 from contextlib import asynccontextmanager
+from typing import Optional
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
 from app.core.logging import setup_logging, get_logger
-from app.api.v1 import health, text_rest, voice_rest, sessions, config, websocket
+from app.api.v1 import health, text_rest, voice_rest, sessions, config, websocket, memories
 from app.services.vad_service import VADService
 from app.services.stt_service import STTService
 from app.services.whisper_cpp_service import WhisperCppService
 from app.services.llm_service import LLMService
 from app.services.tts_service import TTSService
+from app.services.db_service import SQLiteService
+from app.services.memory_service import MemoryService
+from app.services.memory_worker import MemoryWorker
+from app.services.session_service import session_service
 from app.utils.executor import shutdown_executors
 
 logger = get_logger()
+
 
 # Global service instances
 vad_service: VADService = None
 stt_service: STTService = None
 llm_service: LLMService = None
 tts_service: TTSService = None
+db_service: Optional[SQLiteService] = None
+memory_service: Optional[MemoryService] = None
+memory_worker: Optional[MemoryWorker] = None
 
 
 @asynccontextmanager
@@ -33,6 +42,7 @@ async def lifespan(app: FastAPI):
     Handles startup and shutdown tasks.
     """
     global vad_service, stt_service, llm_service, tts_service
+    global db_service, memory_service, memory_worker
 
     # Startup
     setup_logging(settings.server.log_level)
@@ -62,11 +72,32 @@ async def lifespan(app: FastAPI):
     tts_service = TTSService(settings.tts)
     tts_service.initialize()
 
+    # Initialize SQLite database service
+    db_service = SQLiteService(settings.database)
+    db_service.initialize()
+    if db_service.is_connected:
+        logger.info("SQLite database service initialized")
+        await db_service.ensure_user("default_user")
+
+    # Initialize Memory Service and Worker
+    memory_service = MemoryService(
+        db=db_service,
+        default_system_prompt=settings.llm.system_prompt,
+        default_user_id="default_user",
+    )
+    memory_worker = MemoryWorker(llm=llm_service, db=db_service)
+
+    # Wire database and memory services into SessionService
+    session_service.db = db_service
+    session_service.memory_service = memory_service
+    session_service.memory_worker = memory_worker
+
     # Pass services to endpoint modules
     text_rest.init_services(llm_service, tts_service)
     voice_rest.init_services(stt_service, llm_service, tts_service)
     websocket.init_services(vad_service, stt_service, llm_service, tts_service)
-
+    memories.init_services(db_service, memory_service)
+    sessions.init_services(db_service)
     logger.info("All services initialized successfully")
 
     yield
@@ -74,6 +105,8 @@ async def lifespan(app: FastAPI):
     # Shutdown
     logger.info("TalkBuddy shutting down...")
 
+    if db_service:
+        db_service.close()
     if vad_service:
         vad_service.shutdown()
     if stt_service:
@@ -117,6 +150,7 @@ def create_app() -> FastAPI:
     app.include_router(websocket.router, prefix="/api/v1", tags=["websocket"])
     app.include_router(sessions.router, prefix="/api/v1", tags=["sessions"])
     app.include_router(config.router, prefix="/api/v1", tags=["config"])
+    app.include_router(memories.router, prefix="/api/v1", tags=["memories"])
 
     return app
 
