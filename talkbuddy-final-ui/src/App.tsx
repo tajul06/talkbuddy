@@ -73,6 +73,16 @@ function extractErrorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
+function isConnectionErrorMessage(msg: string | null): boolean {
+  if (!msg) return false;
+  return (
+    msg.startsWith('Backend offline') ||
+    msg.startsWith('Request failed') ||
+    msg.includes('502') ||
+    msg.includes('503')
+  );
+}
+
 function formatDateLabel(epochSeconds: number): string {
   if (!epochSeconds || Number.isNaN(epochSeconds)) return 'Recently';
   const nowMs = Date.now();
@@ -214,7 +224,9 @@ export default function App() {
   const [newMemoryText, setNewMemoryText] = useState('');
   const [memorySubmitting, setMemorySubmitting] = useState(false);
 
-  const [backendError, setBackendError] = useState<string | null>(null);
+  const [healthError, setHealthError] = useState<string | null>(null);
+  const [dataError, setDataError] = useState<string | null>(null);
+  const backendError = healthError || dataError;
 
   // Voice Preview
   const [previewingId, setPreviewingId] = useState<string | null>(null);
@@ -276,12 +288,12 @@ export default function App() {
     try {
       const health = await apiClient.getHealth();
       if (!health.llm_server_reachable) {
-        setBackendError('Backend connected, but the local LLM server is unreachable.');
+        setHealthError('Backend connected, but the local LLM server is unreachable.');
       } else {
-        setBackendError(null);
+        setHealthError(null);
       }
     } catch (err) {
-      setBackendError(extractErrorMessage(err, 'Backend offline — start the FastAPI server on port 8000.'));
+      setHealthError(extractErrorMessage(err, 'Backend offline — start the FastAPI server on port 8000.'));
     }
   }, []);
 
@@ -291,11 +303,10 @@ export default function App() {
       const sessions = await apiClient.listPastCalls(DEFAULT_USER_ID, 50);
       setPastCalls(sessions.map(mapPastSession));
       setCallsLoaded(true);
-      setBackendError((prev) =>
-        prev && prev.startsWith('Backend offline') ? null : prev,
-      );
+      setDataError(null);
+      setHealthError((prev) => (isConnectionErrorMessage(prev) ? null : prev));
     } catch (err) {
-      setBackendError(extractErrorMessage(err, 'Failed to load past calls from backend.'));
+      setDataError(extractErrorMessage(err, 'Failed to load past calls from backend.'));
     } finally {
       setCallsLoading(false);
     }
@@ -306,11 +317,10 @@ export default function App() {
     try {
       const facts = await apiClient.listFacts(DEFAULT_USER_ID);
       setMemories(facts);
-      setBackendError((prev) =>
-        prev && prev.startsWith('Backend offline') ? null : prev,
-      );
+      setDataError(null);
+      setHealthError((prev) => (isConnectionErrorMessage(prev) ? null : prev));
     } catch (err) {
-      setBackendError(extractErrorMessage(err, 'Failed to load memory facts from backend.'));
+      setDataError(extractErrorMessage(err, 'Failed to load memory facts from backend.'));
     } finally {
       setMemoriesLoading(false);
     }
@@ -538,7 +548,7 @@ export default function App() {
                 ? err.message
                 : err.message || 'Voice connection failed';
             setCallError(message);
-            setVoiceState((curr) => (curr === 'connecting' ? 'idle' : curr));
+            setVoiceState('disconnected');
           },
           onClose: (event) => {
             if (!inCallRef.current) return;
@@ -547,12 +557,12 @@ export default function App() {
                 'Voice connection closed — verify the FastAPI backend is running on port 8000.',
               );
             }
-            setVoiceState('idle');
+            setVoiceState('disconnected');
           },
         });
       } catch (err) {
         setCallError(extractErrorMessage(err, 'Unable to start voice session.'));
-        setVoiceState('idle');
+        setVoiceState('disconnected');
       }
     },
     [
@@ -619,7 +629,12 @@ export default function App() {
     ]);
 
     const prevState = voiceState;
-    if (prevState === 'listening' || prevState === 'idle' || prevState === 'muted') {
+    if (
+      prevState === 'listening' ||
+      prevState === 'idle' ||
+      prevState === 'muted' ||
+      prevState === 'disconnected'
+    ) {
       setVoiceState('thinking');
     }
 
@@ -638,15 +653,21 @@ export default function App() {
           text: res.assistant_message,
         },
       ]);
-      setVoiceState((curr) =>
-        curr === 'thinking' ? (isMutedRef.current ? 'muted' : 'listening') : curr,
-      );
+      setVoiceState((curr) => {
+        if (curr !== 'thinking') return curr;
+        if (prevState === 'disconnected') return 'disconnected';
+        return isMutedRef.current ? 'muted' : 'listening';
+      });
     } catch (err) {
       setCallError(
         extractErrorMessage(err, 'Backend offline — unable to send text note.'),
       );
       setVoiceState((curr) =>
-        curr === 'thinking' ? (isMutedRef.current ? 'muted' : 'idle') : curr,
+        curr === 'thinking'
+          ? isMutedRef.current
+            ? 'muted'
+            : 'disconnected'
+          : curr,
       );
     } finally {
       setSendingNote(false);
@@ -659,25 +680,27 @@ export default function App() {
     if (!trimmed || memorySubmitting) return;
 
     setMemorySubmitting(true);
-    setBackendError(null);
+    setDataError(null);
     try {
       const created = await apiClient.createFact(trimmed, 'personal', DEFAULT_USER_ID);
       setMemories((prev) => [created, ...prev]);
       setNewMemoryText('');
+      setHealthError((prev) => (isConnectionErrorMessage(prev) ? null : prev));
     } catch (err) {
-      setBackendError(extractErrorMessage(err, 'Unable to save memory detail.'));
+      setDataError(extractErrorMessage(err, 'Unable to save memory detail.'));
     } finally {
       setMemorySubmitting(false);
     }
   };
 
   const handleDeleteMemory = async (factId: number) => {
-    setBackendError(null);
+    setDataError(null);
     try {
       await apiClient.deleteFact(factId);
       setMemories((prev) => prev.filter((m) => m.id !== factId));
+      setHealthError((prev) => (isConnectionErrorMessage(prev) ? null : prev));
     } catch (err) {
-      setBackendError(extractErrorMessage(err, 'Unable to remove memory detail.'));
+      setDataError(extractErrorMessage(err, 'Unable to remove memory detail.'));
     }
   };
 
@@ -692,11 +715,12 @@ export default function App() {
       setPastCalls([]);
       setConfirmClearHistory(false);
       setSettingsError(null);
-      setBackendError(null);
+      setDataError(null);
+      setHealthError((prev) => (isConnectionErrorMessage(prev) ? null : prev));
     } catch (err) {
       const msg = extractErrorMessage(err, 'Unable to clear call history.');
       setSettingsError(msg);
-      setBackendError(msg);
+      setDataError(msg);
       setConfirmClearHistory(false);
     }
   };
@@ -712,11 +736,12 @@ export default function App() {
       setMemories([]);
       setConfirmWipeMemory(false);
       setSettingsError(null);
-      setBackendError(null);
+      setDataError(null);
+      setHealthError((prev) => (isConnectionErrorMessage(prev) ? null : prev));
     } catch (err) {
       const msg = extractErrorMessage(err, 'Unable to wipe memory.');
       setSettingsError(msg);
-      setBackendError(msg);
+      setDataError(msg);
       setConfirmWipeMemory(false);
     }
   };
@@ -745,7 +770,9 @@ export default function App() {
             ? 'Speaking'
             : voiceState === 'muted'
               ? 'Muted'
-              : 'Ready';
+              : voiceState === 'disconnected'
+                ? 'Disconnected'
+                : 'Ready';
 
   const micAnalyserRef = voiceSessionRef.current.micAnalyserRef;
   const playbackAnalyserRef = voiceSessionRef.current.playbackAnalyserRef;

@@ -7,7 +7,8 @@ export type VoiceVisualState =
   | 'listening'
   | 'thinking'
   | 'speaking'
-  | 'muted';
+  | 'muted'
+  | 'disconnected';
 
 export interface AcousticThreadProps {
   voiceState: VoiceVisualState;
@@ -147,7 +148,7 @@ export function AcousticThread({
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
 
-      if (vs === 'idle' || vs === 'muted') {
+      if (vs === 'idle' || vs === 'muted' || vs === 'disconnected') {
         ctx.beginPath();
         ctx.moveTo(0, midY);
         ctx.lineTo(width, midY);
