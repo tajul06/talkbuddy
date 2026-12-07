@@ -218,6 +218,10 @@ async def voice_stream(websocket: WebSocket):
                 asyncio.create_task(_safe_send_json(ws_messages.make_llm_chunk(token)))
 
         def on_interrupted():
+            nonlocal speaking_turns_pending, deferred_listening
+            speaking_turns_pending = 0
+            deferred_listening = False
+            assistant_chunks.clear()
             if not closing:
                 asyncio.create_task(_safe_send_json(ws_messages.make_interrupted()))
 
@@ -252,16 +256,15 @@ async def voice_stream(websocket: WebSocket):
             try:
                 async for audio_float32 in orchestrator.audio_output_stream():
                     if audio_float32 is None:
-                        assistant_text = "".join(assistant_chunks)
+                        full_reply = "".join(assistant_chunks).strip()
                         assistant_chunks.clear()
-                        if assistant_text.strip():
-                            session.add_message("assistant", assistant_text)
-                            if not init_msg.incognito and db_service and db_service.is_connected:
-                                _track_db_task(db_service.add_message(session_id, "assistant", assistant_text))
-                        # End of turn
-                        await websocket.send_json(ws_messages.make_turn_end())
                         if speaking_turns_pending > 0:
                             speaking_turns_pending -= 1
+                        if full_reply:
+                            session.add_message("assistant", full_reply)
+                            if not init_msg.incognito and db_service and db_service.is_connected:
+                                _track_db_task(db_service.add_message(session_id, "assistant", full_reply))
+                            await _safe_send_json(ws_messages.make_turn_end())
                         if speaking_turns_pending == 0 and deferred_listening:
                             deferred_listening = False
                             await _safe_send_json(ws_messages.make_agent_state("LISTENING"))
@@ -359,24 +362,27 @@ async def voice_stream(websocket: WebSocket):
                 except asyncio.CancelledError:
                     pass
 
-            if pending_db_tasks:
-                await asyncio.gather(*list(pending_db_tasks), return_exceptions=True)
+            try:
+                if pending_db_tasks:
+                    await asyncio.gather(*list(pending_db_tasks), return_exceptions=True)
 
-            if init_msg is not None and not init_msg.incognito and session is not None:
-                if db_service and db_service.is_connected:
-                    await db_service.end_session(session_id)
-                if memory_worker:
-                    history_dicts = [
-                        {"role": m.role, "content": m.content}
-                        for m in session.history[1:]
-                    ]
-                    if history_dicts:
-                        await memory_worker.run_memory_tasks(
-                            session_id,
-                            user_id,
-                            history_dicts,
-                            extract_facts=init_msg.remember_details,
-                        )
+                if init_msg is not None and not init_msg.incognito and session is not None:
+                    if db_service and db_service.is_connected:
+                        await db_service.end_session(session_id)
+                    if memory_worker:
+                        history_dicts = [
+                            {"role": m.role, "content": m.content}
+                            for m in session.history[1:]
+                        ]
+                        if history_dicts:
+                            await memory_worker.run_memory_tasks(
+                                session_id,
+                                user_id,
+                                history_dicts,
+                                extract_facts=init_msg.remember_details,
+                            )
+            except Exception as e:
+                logger.error(f"Error during WebSocket session {session_id} cleanup: {e}")
 
             try:
                 await websocket.close()

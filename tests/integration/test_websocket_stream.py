@@ -333,38 +333,80 @@ def test_ws_remember_details_false_saves_past_only(ws_env):
 def test_ws_barge_in_during_opening_text(ws_env):
     client: TestClient = ws_env["client"]
     tts: _StubTTSService = ws_env["tts"]
+    vad: _StubVADService = ws_env["vad"]
+    db_path = ws_env["db_path"]
 
-    first_started = threading.Event()
+    second_started = threading.Event()
     release_state: Dict[str, Any] = {}
 
     async def slow_synthesize(text: str, **kwargs) -> np.ndarray:
-        if len(tts.synthesize_calls) == 1:
+        # Let sentence 1 enqueue audio, then pause on sentence 2 so interrupt drains queued audio
+        if len(tts.synthesize_calls) == 2:
             release_state["loop"] = asyncio.get_running_loop()
             release_state["event"] = asyncio.Event()
-            first_started.set()
+            second_started.set()
             await release_state["event"].wait()
         return np.full(120, 0.1, dtype=np.float32)
 
     tts.custom_synthesize = slow_synthesize
 
+    vad.scripted_events = [
+        (True, VAD_START),
+        (True, VAD_END),
+    ]
+    pcm_frame = np.zeros(VAD_FRAME_SAMPLES, dtype=np.int16).tobytes()
+
     with client.websocket_connect("/api/v1/voice/stream") as ws:
         ws.send_json({
             "type": "init",
-            "opening_text": "Welcome back! How can I help you today?",
+            "opening_text": "Welcome back to TalkBuddy! How can I help you today?",
         })
+        session_ev = _receive_until(ws, lambda e: e.get("type") == "session")[0]
+        sess_id = session_ev["session_id"]
 
-        assert first_started.wait(timeout=3.0)
+        assert second_started.wait(timeout=3.0)
         ws.send_json({"type": "interrupt"})
         release_state["loop"].call_soon_threadsafe(release_state["event"].set)
 
-        events = _receive_until(
+        barge_events = _receive_until(
             ws,
             lambda e: e.get("type") == "agent_state" and e.get("state") == "LISTENING",
         )
 
-    assert any(e.get("type") == "interrupted" for e in events)
-    assert events[-1] == {"type": "agent_state", "state": "LISTENING"}
-    assert len(tts.synthesize_calls) == 1
+        assert any(e.get("type") == "interrupted" for e in barge_events)
+        assert not any(e.get("type") == "turn_end" for e in barge_events)
+        assert barge_events[-1] == {"type": "agent_state", "state": "LISTENING"}
+
+        # Interrupted greeting must NOT be recorded in session history
+        active_session = session_service.get(sess_id)
+        assert active_session is not None
+        assert len(active_session.history) == 1  # Only system prompt
+
+        # Subsequent turn must still complete turn_end -> LISTENING without concatenating interrupted text
+        ws.send_bytes(pcm_frame)
+        ws.send_bytes(pcm_frame)
+        followup_events = _receive_until(
+            ws,
+            lambda e: e.get("type") == "agent_state" and e.get("state") == "LISTENING",
+        )
+        assert any(e.get("type") == "turn_end" for e in followup_events)
+        assert followup_events[-1] == {"type": "agent_state", "state": "LISTENING"}
+
+        assistant_msgs = [m.content for m in active_session.history if m.role == "assistant"]
+        assert assistant_msgs == ["Sure, here is one."]
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute(
+            "SELECT role, content FROM messages WHERE session_id = ? ORDER BY id ASC",
+            (sess_id,),
+        ).fetchall()
+        assert rows == [
+            ("user", "Tell me a joke"),
+            ("assistant", "Sure, here is one."),
+        ]
+    finally:
+        conn.close()
 
 
 def test_ws_invalid_resume_session_id(ws_env):
