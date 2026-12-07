@@ -5,6 +5,7 @@ Supports Whisper (whisper.cpp or faster-whisper) and Parakeet TDT (onnx-asr).
 
 import asyncio
 import gc
+import inspect
 import time
 from typing import Literal, Optional, Tuple, Union
 
@@ -187,7 +188,7 @@ class STTManager:
     @property
     def is_loaded(self) -> bool:
         """Check if the active adapter is loaded."""
-        return self._adapter.is_loaded
+        return self._adapter is not None and self._adapter.is_loaded
 
     async def initialize(self, engine: Optional[STTEngine] = None) -> int:
         """Load the target adapter and run a 0.5s silent warmup."""
@@ -196,8 +197,8 @@ class STTManager:
             raise ValueError(f"Unsupported STT engine: {target!r}")
 
         async with self._lock:
-            if target != self._engine:
-                if self._adapter.is_loaded:
+            if self._adapter is None or target != self._engine:
+                if self._adapter is not None and self._adapter.is_loaded:
                     self._adapter.unload()
                     gc.collect()
                 self._adapter = self._build_adapter(target)
@@ -208,11 +209,11 @@ class STTManager:
                 await asyncio.to_thread(self._load_adapter, self._adapter)
             load_ms = int((time.perf_counter() - start) * 1000)
 
-        try:
-            warmup_audio = np.zeros(8000, dtype=np.float32)
-            await self._adapter.transcribe(warmup_audio, sample_rate=16000)
-        except Exception as exc:
-            logger.warning(f"STT warmup failed for engine {self._engine!r}: {exc}")
+            try:
+                warmup_audio = np.zeros(8000, dtype=np.float32)
+                await self._adapter.transcribe(warmup_audio, sample_rate=16000)
+            except Exception as exc:
+                logger.warning(f"STT warmup failed for engine {self._engine!r}: {exc}")
 
         return load_ms
 
@@ -222,16 +223,29 @@ class STTManager:
             raise ValueError(f"Unsupported STT engine: {engine!r}")
 
         async with self._lock:
-            if self._engine == engine and self._adapter.is_loaded:
+            if self._adapter is not None and self._engine == engine and self._adapter.is_loaded:
                 return (False, 0)
 
-            if self._adapter.is_loaded:
+            was_loaded = self._adapter is not None and self._adapter.is_loaded
+            if was_loaded:
                 self._adapter.unload()
             gc.collect()
 
             new_adapter = self._build_adapter(engine)
             start = time.perf_counter()
-            await asyncio.to_thread(self._load_adapter, new_adapter)
+            try:
+                await asyncio.to_thread(self._load_adapter, new_adapter)
+            except Exception:
+                if was_loaded:
+                    prev_adapter = self._build_adapter(self._engine)
+                    try:
+                        await asyncio.to_thread(self._load_adapter, prev_adapter)
+                        self._adapter = prev_adapter
+                    except Exception as rollback_exc:
+                        logger.warning(
+                            f"Failed to reload previous STT engine {self._engine!r} after switch error: {rollback_exc}"
+                        )
+                raise
             load_ms = int((time.perf_counter() - start) * 1000)
 
             self._adapter = new_adapter
@@ -242,6 +256,8 @@ class STTManager:
         """Normalize audio and transcribe using the active STT adapter."""
         normalized = _normalize_audio_f32(audio_f32)
         async with self._lock:
+            if self._adapter is None:
+                self._adapter = self._build_adapter(self._engine)
             if not self._adapter.is_loaded:
                 await asyncio.to_thread(self._load_adapter, self._adapter)
             return await self._adapter.transcribe(normalized, sample_rate=sample_rate)
@@ -249,8 +265,12 @@ class STTManager:
     async def shutdown(self) -> None:
         """Unload active adapter and reclaim memory."""
         async with self._lock:
-            if self._adapter.is_loaded:
-                self._adapter.unload()
+            if self._adapter is not None:
+                if inspect.iscoroutinefunction(getattr(self._adapter, "shutdown", None)):
+                    await self._adapter.shutdown()
+                elif self._adapter.is_loaded:
+                    self._adapter.unload()
+                self._adapter = None
             gc.collect()
 
 

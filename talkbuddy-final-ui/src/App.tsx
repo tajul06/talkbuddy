@@ -345,6 +345,11 @@ export default function App() {
   const experimentsMutationSeqRef = useRef(0);
   const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
   const promptRequestIdRef = useRef(0);
+  const sttSwitchingRef = useRef(false);
+
+  useEffect(() => {
+    sttSwitchingRef.current = sttSwitching;
+  }, [sttSwitching]);
 
   useEffect(() => {
     activePersonaRef.current = activePersona;
@@ -509,9 +514,23 @@ export default function App() {
         try {
           const updated = await saveExperimentsSettings(patch);
           const merged = { ...DEFAULT_EXPERIMENTS, ...updated };
-          persistedExperimentsRef.current = merged;
+          if (sttSwitchingRef.current) {
+            persistedExperimentsRef.current = {
+              ...merged,
+              stt_engine: persistedExperimentsRef.current.stt_engine,
+            };
+          } else {
+            persistedExperimentsRef.current = merged;
+          }
           if (experimentsMutationSeqRef.current === requestSeq) {
-            setExperiments(merged);
+            if (sttSwitchingRef.current) {
+              setExperiments((prev) => ({
+                ...merged,
+                stt_engine: prev.stt_engine,
+              }));
+            } else {
+              setExperiments(merged);
+            }
           }
         } catch (err) {
           setExperimentsError(
@@ -532,6 +551,7 @@ export default function App() {
       }
       const prevEngine = experiments.stt_engine;
       updateLocalExperiments({ stt_engine: nextEngine });
+      sttSwitchingRef.current = true;
       setSttSwitching(true);
       setSttSwitchingTarget(nextEngine);
       setSttError(null);
@@ -548,6 +568,7 @@ export default function App() {
           extractErrorMessage(err, 'Failed to switch speech-to-text engine.'),
         );
       } finally {
+        sttSwitchingRef.current = false;
         setSttSwitching(false);
         setSttSwitchingTarget(null);
       }
@@ -592,6 +613,7 @@ export default function App() {
         experimentsMutationSeqRef.current += 1;
         setExperiments(merged);
         setExperimentsError(null);
+        setSttError(null);
         if (merged.base_url) {
           void refreshModels(merged.base_url, merged.api_key);
         }

@@ -187,3 +187,64 @@ class TestSTTManagerLifecycleAndSwitching:
 
         assert not mgr.is_loaded
         mock_gc.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_shutdown_awaits_async_adapter_shutdown(self):
+        settings = STTSettings(backend="whisper.cpp")
+        mgr = STTManager(settings=settings, initial_engine="whisper")
+        mock_client = MagicMock()
+        mock_client.aclose = AsyncMock()
+        mgr._adapter._client = mock_client
+        assert mgr.is_loaded
+
+        with patch("app.services.stt_service.gc.collect") as mock_gc:
+            await mgr.shutdown()
+
+        assert not mgr.is_loaded
+        mock_client.aclose.assert_awaited_once()
+        mock_gc.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_set_engine_parakeet_to_whisper_unloads_and_reloads(self):
+        settings = STTSettings(backend="whisper.cpp")
+        mgr = STTManager(settings=settings, initial_engine="parakeet")
+        mgr._adapter._model = MagicMock()
+        assert mgr.is_loaded
+
+        with patch.object(mgr._adapter, "unload", wraps=mgr._adapter.unload) as mock_unload, \
+             patch("app.services.stt_service.gc.collect") as mock_gc, \
+             patch.object(WhisperCppService, "initialize", autospec=True) as mock_init:
+            mock_init.side_effect = lambda self: setattr(self, "_client", MagicMock())
+            switched, load_ms = await mgr.set_engine("whisper")
+
+        assert switched is True
+        assert isinstance(load_ms, int)
+        assert mgr.engine == "whisper"
+        assert isinstance(mgr._adapter, WhisperCppService)
+        assert mgr.is_loaded
+        mock_unload.assert_called_once()
+        mock_gc.assert_called_once()
+        mock_init.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_set_engine_rollback_reloads_previous_on_failure(self):
+        settings = STTSettings(backend="whisper.cpp")
+        mgr = STTManager(settings=settings, initial_engine="whisper")
+        mock_client = MagicMock()
+        mock_client.aclose = AsyncMock()
+        mgr._adapter._client = mock_client
+        assert mgr.is_loaded
+
+        fake_onnx_asr = ModuleType("onnx_asr")
+        fake_onnx_asr.load_model = MagicMock(side_effect=RuntimeError("onnx load boom"))
+
+        with patch.dict(sys.modules, {"onnx_asr": fake_onnx_asr}), \
+             patch.object(WhisperCppService, "initialize", autospec=True) as mock_init:
+            mock_init.side_effect = lambda self: setattr(self, "_client", MagicMock())
+            with pytest.raises(RuntimeError, match="onnx load boom"):
+                await mgr.set_engine("parakeet")
+
+        assert mgr.engine == "whisper"
+        assert isinstance(mgr._adapter, WhisperCppService)
+        assert mgr.is_loaded
+        mock_init.assert_called_once()

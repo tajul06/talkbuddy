@@ -28,6 +28,7 @@ class WhisperCppService:
         # whisper.cpp server URL
         self.server_url = "http://localhost:8081"
         self._client: Optional[httpx.AsyncClient] = None
+        self._close_tasks: set[asyncio.Task] = set()
 
     def initialize(self) -> None:
         """Initialize HTTP client for whisper-server."""
@@ -107,7 +108,9 @@ class WhisperCppService:
             self._client = None
             try:
                 loop = asyncio.get_running_loop()
-                loop.create_task(client.aclose())
+                task = loop.create_task(client.aclose())
+                self._close_tasks.add(task)
+                task.add_done_callback(self._close_tasks.discard)
             except RuntimeError:
                 asyncio.run(client.aclose())
 
