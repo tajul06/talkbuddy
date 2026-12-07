@@ -5,6 +5,7 @@ Each stage runs concurrently: TTS starts on Sentence 1 while LLM generates Sente
 """
 
 import asyncio
+import inspect
 import re
 from typing import AsyncGenerator, Callable, Dict, List, Optional
 
@@ -27,6 +28,8 @@ from app.services.tts_service import TTSService
 from app.services.vad_service import VADService
 
 logger = get_logger()
+
+PARAKEET_MAX_UTTERANCE_SAMPLES = 25 * 16000
 
 
 def sanitize_tts_text(text: str) -> str:
@@ -85,6 +88,12 @@ class PipelineOrchestrator:
         self._speech_buffer: List[np.ndarray] = []
         self._coordinator = InterruptionCoordinator()
         self._audio_out_queue: asyncio.Queue[Optional[np.ndarray]] = asyncio.Queue()
+        try:
+            self._stt_accepts_sample_rate = (
+                "sample_rate" in inspect.signature(self.stt.transcribe).parameters
+            )
+        except (ValueError, TypeError):
+            self._stt_accepts_sample_rate = False
 
     def _set_state(self, new_state: str) -> None:
         """Update agent state and notify via callback."""
@@ -146,6 +155,19 @@ class PipelineOrchestrator:
                 if self.on_vad_event:
                     self.on_vad_event("speech_start", prob)
 
+            if (
+                getattr(self.stt, "engine", "whisper") == "parakeet"
+                and sum(len(c) for c in self._speech_buffer) >= PARAKEET_MAX_UTTERANCE_SAMPLES
+            ):
+                # Parakeet TDT has a 25s safety cap; flush buffer before memory/latency degradation
+                if self.on_vad_event:
+                    self.on_vad_event("speech_end", 0.0)
+                utterance = np.concatenate(self._speech_buffer)
+                self._speech_buffer = []
+                self.vad.reset_state()
+                self._set_state(STATE_THINKING)
+                asyncio.create_task(self._run_inference_pipeline(utterance))
+
         elif state == VAD_END and self._speech_buffer:
             # Full utterance collected — run STT → LLM → TTS
             if self.on_vad_event:
@@ -176,7 +198,10 @@ class PipelineOrchestrator:
         # --- Stage 1: STT ---
         stt_start = time.perf_counter()
         try:
-            user_text = await self.stt.transcribe(utterance)
+            if self._stt_accepts_sample_rate:
+                user_text = await self.stt.transcribe(utterance, sample_rate=16000)
+            else:
+                user_text = await self.stt.transcribe(utterance)
         except Exception as e:
             logger.error(f"STT error: {e}")
             self._set_state(STATE_LISTENING)
@@ -196,7 +221,6 @@ class PipelineOrchestrator:
         if conversation_history:
             messages = conversation_history
         elif self.conversation_history_provider:
-            import inspect
             if inspect.iscoroutinefunction(self.conversation_history_provider) or inspect.isawaitable(self.conversation_history_provider):
                 messages = await self.conversation_history_provider()
             else:
