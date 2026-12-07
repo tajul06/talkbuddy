@@ -112,14 +112,15 @@ class PipelineOrchestrator:
         Args:
             audio_chunk: Float32 numpy array, 512 samples at 16kHz
         """
+        if self._state == STATE_SPEAKING and not self.allow_barge_in:
+            # Barge-in disabled: keep VAD hysteresis clean and ignore audio while speaking
+            self.vad.reset_state()
+            return
+
         prob = self.vad.process_frame(audio_chunk)
         changed, state = self.vad.detect_endpoint(
             prob, min_silence_duration_ms=self.vad_min_silence_ms
         )
-
-        if self._state == STATE_SPEAKING and not self.allow_barge_in:
-            # Barge-in disabled: ignore user speech events while agent is speaking
-            return
 
         if state in (VAD_START, "SPEAKING"):
             # Buffer ongoing speech audio
@@ -260,10 +261,9 @@ class PipelineOrchestrator:
         chunker = SentenceChunker()
         self._set_state(STATE_SPEAKING)
 
-        if self.on_llm_chunk:
-            self.on_llm_chunk(text)
-
         try:
+            if self.on_llm_chunk:
+                self.on_llm_chunk(text)
             sentences = chunker.add_token(text) + chunker.flush()
             for sentence in sentences:
                 if token.is_cancelled():

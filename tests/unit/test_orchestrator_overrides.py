@@ -252,3 +252,59 @@ async def test_speak_text_interrupt_mid_stream_cancels_cleanly():
     while not orchestrator._audio_out_queue.empty():
         queued.append(await orchestrator._audio_out_queue.get())
     assert queued == [None]
+
+
+@pytest.mark.asyncio
+async def test_allow_barge_in_false_keeps_vad_triggered_false_while_speaking():
+    settings = VADSettings(threshold=0.5, min_speech_duration_ms=32, min_silence_duration_ms=350)
+    vad = VADService(settings)
+    vad.process_frame = MagicMock(return_value=0.95)
+    _, stt, llm, tts = _make_mock_services()
+
+    vad_events = []
+    orchestrator = PipelineOrchestrator(
+        vad=vad,
+        stt=stt,
+        llm=llm,
+        tts=tts,
+        on_vad_event=lambda s, p: vad_events.append((s, p)),
+        allow_barge_in=False,
+    )
+    orchestrator._set_state(STATE_SPEAKING)
+
+    chunk = np.zeros(VAD_FRAME_SAMPLES, dtype=np.float32)
+    await orchestrator.process_audio_chunk(chunk)
+    await orchestrator.process_audio_chunk(chunk)
+
+    assert vad._triggered is False
+    vad.process_frame.assert_not_called()
+    assert vad_events == []
+
+    # Once back to LISTENING, next speech chunk triggers VAD_START cleanly without clipping
+    orchestrator._set_state(STATE_LISTENING)
+    await orchestrator.process_audio_chunk(chunk)
+    assert vad._triggered is True
+    assert vad_events == [("speech_start", 0.95)]
+
+
+@pytest.mark.asyncio
+async def test_speak_text_enqueues_none_sentinel_if_on_llm_chunk_raises():
+    vad, stt, llm, tts = _make_mock_services()
+
+    def failing_chunk_cb(_text: str) -> None:
+        raise RuntimeError("ws closed")
+
+    states = []
+    orchestrator = PipelineOrchestrator(
+        vad=vad,
+        stt=stt,
+        llm=llm,
+        tts=tts,
+        on_state_change=states.append,
+        on_llm_chunk=failing_chunk_cb,
+    )
+
+    await orchestrator.speak_text("Hello")
+
+    assert states == [STATE_SPEAKING, STATE_LISTENING]
+    assert await orchestrator._audio_out_queue.get() is None
