@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Mic,
   MicOff,
@@ -25,8 +26,18 @@ import {
 import {
   ApiError,
   apiClient,
+  fetchLlmModels,
+  getExperimentsSettings,
+  getPersonaPrompts,
+  resetNsfwPromptOverride,
+  saveExperimentsSettings,
+  saveNsfwPromptOverride,
+  testLlmConnection,
+  type ExperimentsSettings,
+  type LlmTestResponse,
   type MemoryFact,
   type PastSession,
+  type PromptBundle,
 } from './api/client';
 import { VoiceCallSession, type AgentState } from './audio/voiceSocket';
 import { AmbientRoomEngine, playVoicePreview } from './audio/ambientEngine';
@@ -58,6 +69,50 @@ interface PastCallView {
 }
 
 const DEFAULT_USER_ID = 'default_user';
+
+const DEFAULT_EXPERIMENTS: ExperimentsSettings = {
+  base_url: '',
+  api_key: '',
+  model: '',
+  nsfw_enabled: false,
+  nsfw_confirmed: false,
+  nsfw_model_override: '',
+  ephemeral_no_history: true,
+  pause_memory_writes: true,
+};
+
+const ENDPOINT_PRESETS = [
+  { id: 'ollama', label: 'Ollama', url: 'http://127.0.0.1:11434/v1' },
+  { id: 'lmstudio', label: 'LM Studio', url: 'http://127.0.0.1:1234/v1' },
+  { id: 'llamacpp', label: 'llama.cpp', url: 'http://127.0.0.1:8080/v1' },
+  { id: 'custom', label: 'Custom', url: '' },
+] as const;
+
+function normalizeBaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  return trimmed.endsWith('/v1') ? trimmed : `${trimmed}/v1`;
+}
+
+function classifyHostPrivacy(urlValue: string): 'local' | 'external' | null {
+  const trimmed = urlValue.trim();
+  if (!trimmed) return null;
+  try {
+    const host = new URL(trimmed).hostname.toLowerCase();
+    if (!host) return null;
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host.startsWith('192.168.') ||
+      host.startsWith('10.')
+    ) {
+      return 'local';
+    }
+    return 'external';
+  } catch {
+    return null;
+  }
+}
 
 function extractErrorMessage(err: unknown, fallback: string): string {
   if (err instanceof ApiError) {
@@ -211,6 +266,27 @@ export default function App() {
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [confirmWipeMemory, setConfirmWipeMemory] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
+
+  // Experiments State
+  const [experimentsOpen, setExperimentsOpen] = useState(false);
+  const [experiments, setExperiments] = useState<ExperimentsSettings>(DEFAULT_EXPERIMENTS);
+  const [experimentsError, setExperimentsError] = useState<string | null>(null);
+  const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  const [testLoading, setTestLoading] = useState(false);
+  const [testResult, setTestResult] = useState<LlmTestResponse | null>(null);
+  const [testError, setTestError] = useState<string | null>(null);
+  const [pendingNsfwConfirm, setPendingNsfwConfirm] = useState(false);
+  const [promptEditorOpen, setPromptEditorOpen] = useState(false);
+  const [promptPersonaId, setPromptPersonaId] = useState<string>(PERSONAS[0].id);
+  const [promptBundle, setPromptBundle] = useState<PromptBundle | null>(null);
+  const [promptDraft, setPromptDraft] = useState('');
+  const [promptLoading, setPromptLoading] = useState(false);
+  const [promptSaving, setPromptSaving] = useState(false);
+  const [promptStatus, setPromptStatus] = useState<string | null>(null);
+  const [callSettingsDirty, setCallSettingsDirty] = useState(false);
+  const baseUrlInputRef = useRef<HTMLInputElement | null>(null);
 
   // Collections & Backend Status
   const [pastCalls, setPastCalls] = useState<PastCallView[]>([]);
@@ -371,11 +447,87 @@ export default function App() {
     }
   }, []);
 
-  useEffect(() => {
-    if (settingsOpen) {
-      void loadAudioDevices();
+  const refreshModels = useCallback(async (baseUrl: string, apiKey?: string) => {
+    const normalized = normalizeBaseUrl(baseUrl);
+    if (!normalized) {
+      setAvailableModels([]);
+      setModelsError(null);
+      return;
     }
-  }, [settingsOpen, loadAudioDevices]);
+    setModelsLoading(true);
+    setModelsError(null);
+    try {
+      const models = await fetchLlmModels(normalized, apiKey);
+      setAvailableModels(models);
+      if (models.length === 0) {
+        setModelsError('No models returned by endpoint. Enter a model ID below.');
+      }
+    } catch (err) {
+      setAvailableModels([]);
+      setModelsError(extractErrorMessage(err, 'Could not fetch models from endpoint.'));
+    } finally {
+      setModelsLoading(false);
+    }
+  }, []);
+
+  const persistExperiments = useCallback(
+    async (patch: Partial<ExperimentsSettings>, marksCallDirty = false) => {
+      setExperiments((prev) => ({ ...prev, ...patch }));
+      setExperimentsError(null);
+      if (marksCallDirty && inCallRef.current) {
+        setCallSettingsDirty(true);
+      }
+      try {
+        const updated = await saveExperimentsSettings(patch);
+        setExperiments({ ...DEFAULT_EXPERIMENTS, ...updated });
+      } catch (err) {
+        setExperimentsError(extractErrorMessage(err, 'Failed to save Experiments settings.'));
+      }
+    },
+    [],
+  );
+
+  const loadPrompts = useCallback(async (personaId: string) => {
+    setPromptLoading(true);
+    setPromptStatus(null);
+    try {
+      const bundle = await getPersonaPrompts(personaId);
+      setPromptBundle(bundle);
+      setPromptDraft(bundle.active_nsfw_prompt);
+    } catch (err) {
+      setPromptStatus(extractErrorMessage(err, 'Failed to load prompt.'));
+    } finally {
+      setPromptLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    void loadAudioDevices();
+    let cancelled = false;
+    void (async () => {
+      try {
+        const data = await getExperimentsSettings();
+        if (cancelled) return;
+        const merged = { ...DEFAULT_EXPERIMENTS, ...data };
+        setExperiments(merged);
+        setExperimentsError(null);
+        if (merged.base_url) {
+          void refreshModels(merged.base_url, merged.api_key);
+        }
+      } catch {
+        // Keep safe defaults if backend is unreachable
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [settingsOpen, loadAudioDevices, refreshModels]);
+
+  useEffect(() => {
+    if (!settingsOpen || !experimentsOpen || !promptEditorOpen) return;
+    void loadPrompts(promptPersonaId);
+  }, [settingsOpen, experimentsOpen, promptEditorOpen, promptPersonaId, loadPrompts]);
 
   // Auto-dim for bedside after 15s of inactivity
   useEffect(() => {
@@ -590,6 +742,7 @@ export default function App() {
     setIsMuted(false);
     setVoiceState('idle');
     setInCall(false);
+    setCallSettingsDirty(false);
 
     if (!incognitoDefault) {
       void loadPastCalls();
@@ -600,6 +753,78 @@ export default function App() {
       }, 900);
     }
   }, [incognitoDefault, loadFacts, loadPastCalls]);
+
+  const handleRestartCall = useCallback(() => {
+    const persona = activePersonaRef.current;
+    endCall();
+    setCallSettingsDirty(false);
+    window.setTimeout(() => {
+      void startCall(persona);
+    }, 150);
+  }, [endCall, startCall]);
+
+  const handleTestConnection = useCallback(async () => {
+    const normalized = normalizeBaseUrl(experiments.base_url);
+    if (!normalized) {
+      setTestResult(null);
+      setTestError('Enter a base URL first.');
+      return;
+    }
+    setTestLoading(true);
+    setTestResult(null);
+    setTestError(null);
+    try {
+      const res = await testLlmConnection(
+        normalized,
+        experiments.api_key || undefined,
+        experiments.model || undefined,
+      );
+      setTestResult(res);
+      if (!res.ok) {
+        setTestError(res.error || 'Connection test failed.');
+      }
+    } catch (err) {
+      setTestError(extractErrorMessage(err, 'Connection test failed.'));
+    } finally {
+      setTestLoading(false);
+    }
+  }, [experiments.api_key, experiments.base_url, experiments.model]);
+
+  const handleSavePrompt = useCallback(async () => {
+    setPromptSaving(true);
+    setPromptStatus(null);
+    try {
+      const bundle = await saveNsfwPromptOverride(promptPersonaId, promptDraft);
+      setPromptBundle(bundle);
+      setPromptDraft(bundle.active_nsfw_prompt);
+      setPromptStatus('Saved.');
+      if (inCallRef.current) {
+        setCallSettingsDirty(true);
+      }
+    } catch (err) {
+      setPromptStatus(extractErrorMessage(err, 'Failed to save prompt.'));
+    } finally {
+      setPromptSaving(false);
+    }
+  }, [promptDraft, promptPersonaId]);
+
+  const handleResetPrompt = useCallback(async () => {
+    setPromptSaving(true);
+    setPromptStatus(null);
+    try {
+      const bundle = await resetNsfwPromptOverride(promptPersonaId);
+      setPromptBundle(bundle);
+      setPromptDraft(bundle.active_nsfw_prompt);
+      setPromptStatus('Reset to default.');
+      if (inCallRef.current) {
+        setCallSettingsDirty(true);
+      }
+    } catch (err) {
+      setPromptStatus(extractErrorMessage(err, 'Failed to reset prompt.'));
+    } finally {
+      setPromptSaving(false);
+    }
+  }, [promptPersonaId]);
 
   const toggleMute = () => {
     const nextMuted = !isMuted;
@@ -1671,6 +1896,7 @@ export default function App() {
             setSettingsOpen(false);
             setConfirmClearHistory(false);
             setConfirmWipeMemory(false);
+            setPendingNsfwConfirm(false);
             setSettingsError(null);
           }}
         >
@@ -1693,6 +1919,7 @@ export default function App() {
                   setSettingsOpen(false);
                   setConfirmClearHistory(false);
                   setConfirmWipeMemory(false);
+                  setPendingNsfwConfirm(false);
                   setSettingsError(null);
                 }}
                 className="p-1.5 rounded-[6px] cursor-pointer"
@@ -2108,6 +2335,676 @@ export default function App() {
                     );
                   })}
                 </div>
+              </section>
+
+              {/* Experiments */}
+              <section
+                className="pt-6 border-t space-y-4"
+                style={{ borderColor: 'var(--border-hairline)' }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setExperimentsOpen((v) => !v)}
+                  className="w-full flex items-center justify-between rounded-[6px] py-1 text-left cursor-pointer"
+                  style={{ color: 'var(--text-muted)' }}
+                  aria-expanded={experimentsOpen}
+                >
+                  <span className="text-[12px] font-medium">Experiments</span>
+                  {experimentsOpen ? (
+                    <ChevronDown className="w-4 h-4" strokeWidth={1.5} />
+                  ) : (
+                    <ChevronRight className="w-4 h-4" strokeWidth={1.5} />
+                  )}
+                </button>
+
+                {inCall && callSettingsDirty && (
+                  <div
+                    className="p-3 rounded-[6px] border flex items-center justify-between gap-3"
+                    style={{
+                      backgroundColor: 'var(--bg-canvas)',
+                      borderColor: 'var(--border-hairline)',
+                    }}
+                  >
+                    <span
+                      className="text-[12px] font-normal"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      Restart call to apply changes
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleRestartCall}
+                      className="px-3 py-1.5 rounded-[6px] border text-[12px] font-medium cursor-pointer shrink-0"
+                      style={{
+                        backgroundColor: 'var(--accent)',
+                        borderColor: 'var(--accent)',
+                        color: '#EDEAE4',
+                      }}
+                    >
+                      Restart call
+                    </button>
+                  </div>
+                )}
+
+                {experimentsOpen && (
+                  <div className="space-y-5">
+                    {/* Subsection A: Custom OpenAI-compatible endpoint */}
+                    <div className="space-y-3">
+                      <div className="space-y-1.5">
+                        <label
+                          className="block text-[12px] font-normal"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          Endpoint preset
+                        </label>
+                        <div className="grid grid-cols-4 gap-1.5">
+                          {ENDPOINT_PRESETS.map((preset) => {
+                            const normalizedCurrent = normalizeBaseUrl(experiments.base_url);
+                            const isPresetUrl = ENDPOINT_PRESETS.some(
+                              (p) => p.url && p.url === normalizedCurrent,
+                            );
+                            const active =
+                              preset.id === 'custom'
+                                ? Boolean(normalizedCurrent) && !isPresetUrl
+                                : normalizedCurrent === preset.url;
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                onClick={() => {
+                                  if (preset.id === 'custom') {
+                                    if (isPresetUrl) {
+                                      setExperiments((prev) => ({ ...prev, base_url: '' }));
+                                    }
+                                    baseUrlInputRef.current?.focus();
+                                    return;
+                                  }
+                                  void persistExperiments({ base_url: preset.url }, true);
+                                  void refreshModels(preset.url, experiments.api_key);
+                                }}
+                                className="py-2 px-1 rounded-[6px] border text-[12px] cursor-pointer"
+                                style={{
+                                  backgroundColor: active
+                                    ? 'var(--bg-hover)'
+                                    : 'var(--bg-canvas)',
+                                  borderColor: 'var(--border-hairline)',
+                                  color: active
+                                    ? 'var(--text-primary)'
+                                    : 'var(--text-muted)',
+                                }}
+                              >
+                                <span className={active ? 'font-medium' : 'font-normal'}>
+                                  {preset.label}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label
+                          className="block text-[12px] font-normal"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          Base URL
+                        </label>
+                        <input
+                          ref={baseUrlInputRef}
+                          type="text"
+                          value={experiments.base_url}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setExperiments((prev) => ({ ...prev, base_url: val }));
+                          }}
+                          onBlur={() => {
+                            const normalized = normalizeBaseUrl(experiments.base_url);
+                            if (normalized !== experiments.base_url) {
+                              setExperiments((prev) => ({ ...prev, base_url: normalized }));
+                            }
+                            void persistExperiments({ base_url: normalized }, true);
+                            if (normalized) {
+                              void refreshModels(normalized, experiments.api_key);
+                            } else {
+                              setAvailableModels([]);
+                              setModelsError(null);
+                            }
+                          }}
+                          placeholder="http://127.0.0.1:11434/v1"
+                          className="w-full px-3 py-2 rounded-[6px] border text-[14px] font-normal outline-none"
+                          style={{
+                            backgroundColor: 'var(--bg-canvas)',
+                            borderColor: 'var(--border-hairline)',
+                            color: 'var(--text-primary)',
+                          }}
+                        />
+                        {(() => {
+                          const privacy = classifyHostPrivacy(
+                            normalizeBaseUrl(experiments.base_url),
+                          );
+                          if (privacy === 'local') {
+                            return (
+                              <p
+                                className="text-[12px] font-normal"
+                                style={{ color: 'var(--text-muted)' }}
+                              >
+                                Local network · Private
+                              </p>
+                            );
+                          }
+                          if (privacy === 'external') {
+                            return (
+                              <p
+                                className="text-[12px] font-normal"
+                                style={{ color: 'var(--accent)' }}
+                              >
+                                External URL detected — conversation text will leave this device
+                              </p>
+                            );
+                          }
+                          return null;
+                        })()}
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label
+                            className="block text-[12px] font-normal"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            Model
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void refreshModels(experiments.base_url, experiments.api_key)
+                            }
+                            disabled={modelsLoading || !experiments.base_url.trim()}
+                            className="px-2 py-1 rounded-[6px] border text-[12px] font-normal cursor-pointer disabled:opacity-50"
+                            style={{
+                              backgroundColor: 'var(--bg-canvas)',
+                              borderColor: 'var(--border-hairline)',
+                              color: 'var(--text-muted)',
+                            }}
+                          >
+                            {modelsLoading ? 'Loading...' : 'Refresh'}
+                          </button>
+                        </div>
+
+                        {availableModels.length > 0 && (
+                          <select
+                            value={
+                              availableModels.includes(experiments.model)
+                                ? experiments.model
+                                : ''
+                            }
+                            onChange={(e) => {
+                              void persistExperiments({ model: e.target.value }, true);
+                            }}
+                            className="w-full px-3 py-2 rounded-[6px] border text-[14px] font-normal outline-none cursor-pointer"
+                            style={{
+                              backgroundColor: 'var(--bg-canvas)',
+                              borderColor: 'var(--border-hairline)',
+                              color: 'var(--text-primary)',
+                            }}
+                          >
+                            <option value="">Select a model</option>
+                            {availableModels.map((modelId) => (
+                              <option key={modelId} value={modelId}>
+                                {modelId}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+
+                        <input
+                          type="text"
+                          value={experiments.model}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setExperiments((prev) => ({ ...prev, model: val }));
+                          }}
+                          onBlur={() => {
+                            void persistExperiments(
+                              { model: experiments.model.trim() },
+                              true,
+                            );
+                          }}
+                          placeholder="Manual model ID (e.g. llama3.2:latest)"
+                          className="w-full px-3 py-2 rounded-[6px] border text-[14px] font-normal outline-none"
+                          style={{
+                            backgroundColor: 'var(--bg-canvas)',
+                            borderColor: 'var(--border-hairline)',
+                            color: 'var(--text-primary)',
+                          }}
+                        />
+                        {modelsError && (
+                          <p
+                            className="text-[12px] font-normal"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            {modelsError}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label
+                          className="block text-[12px] font-normal"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          API key (optional)
+                        </label>
+                        <input
+                          type="password"
+                          value={experiments.api_key}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setExperiments((prev) => ({ ...prev, api_key: val }));
+                          }}
+                          onBlur={() => {
+                            void persistExperiments({ api_key: experiments.api_key }, true);
+                          }}
+                          placeholder="Leave blank for local servers"
+                          className="w-full px-3 py-2 rounded-[6px] border text-[14px] font-normal outline-none"
+                          style={{
+                            backgroundColor: 'var(--bg-canvas)',
+                            borderColor: 'var(--border-hairline)',
+                            color: 'var(--text-primary)',
+                          }}
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleTestConnection()}
+                          disabled={testLoading}
+                          className="px-3 py-2 rounded-[6px] border text-[12px] font-medium cursor-pointer disabled:opacity-50"
+                          style={{
+                            backgroundColor: 'var(--bg-canvas)',
+                            borderColor: 'var(--border-hairline)',
+                            color: 'var(--text-primary)',
+                          }}
+                        >
+                          {testLoading ? 'Testing...' : 'Test connection'}
+                        </button>
+
+                        {testResult?.ok && (
+                          <span
+                            className="text-[12px] font-normal"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            {testResult.ttft_ms !== null
+                              ? `Connected · ${testResult.ttft_ms} ms`
+                              : 'Connected'}
+                          </span>
+                        )}
+                        {testError && (
+                          <span
+                            className="text-[12px] font-normal text-right"
+                            style={{ color: 'var(--accent)' }}
+                          >
+                            {testError}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Subsection B: Unfiltered mode */}
+                    <div
+                      className="pt-5 border-t space-y-4"
+                      style={{ borderColor: 'var(--border-hairline)' }}
+                    >
+                      <div className="flex items-center justify-between gap-4">
+                        <div>
+                          <div className="text-[14px] font-normal">Unfiltered mode</div>
+                          <div
+                            className="text-[12px] font-normal"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            Uses an uncensored system prompt
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (experiments.nsfw_enabled) {
+                              setPendingNsfwConfirm(false);
+                              void persistExperiments({ nsfw_enabled: false }, true);
+                              return;
+                            }
+                            if (!experiments.nsfw_confirmed) {
+                              setPendingNsfwConfirm(true);
+                              return;
+                            }
+                            void persistExperiments({ nsfw_enabled: true }, true);
+                          }}
+                          className="px-3 py-1.5 rounded-[6px] border text-[12px] font-medium cursor-pointer shrink-0"
+                          style={{
+                            backgroundColor: experiments.nsfw_enabled
+                              ? 'var(--bg-hover)'
+                              : 'var(--bg-canvas)',
+                            borderColor: 'var(--border-hairline)',
+                            color: experiments.nsfw_enabled
+                              ? 'var(--accent)'
+                              : 'var(--text-muted)',
+                          }}
+                        >
+                          {experiments.nsfw_enabled ? 'On' : 'Off'}
+                        </button>
+                      </div>
+
+                      {pendingNsfwConfirm && !experiments.nsfw_confirmed && (
+                        <div
+                          className="p-3 rounded-[6px] border space-y-2.5"
+                          style={{
+                            backgroundColor: 'var(--bg-canvas)',
+                            borderColor: 'var(--border-hairline)',
+                          }}
+                        >
+                          <p
+                            className="text-[12px] font-normal"
+                            style={{ color: 'var(--text-primary)' }}
+                          >
+                            18+ only · Replaces the persona's full system prompt.
+                          </p>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPendingNsfwConfirm(false);
+                                void persistExperiments(
+                                  { nsfw_confirmed: true, nsfw_enabled: true },
+                                  true,
+                                );
+                              }}
+                              className="px-3 py-1.5 rounded-[6px] border text-[12px] font-medium cursor-pointer"
+                              style={{
+                                backgroundColor: 'var(--accent)',
+                                borderColor: 'var(--accent)',
+                                color: '#EDEAE4',
+                              }}
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPendingNsfwConfirm(false)}
+                              className="px-3 py-1.5 rounded-[6px] border text-[12px] font-normal cursor-pointer"
+                              style={{
+                                backgroundColor: 'var(--bg-surface)',
+                                borderColor: 'var(--border-hairline)',
+                                color: 'var(--text-muted)',
+                              }}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="space-y-1.5">
+                        <label
+                          className="block text-[12px] font-normal"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          Unfiltered model override
+                        </label>
+                        {availableModels.length > 0 && (
+                          <select
+                            value={
+                              availableModels.includes(experiments.nsfw_model_override)
+                                ? experiments.nsfw_model_override
+                                : ''
+                            }
+                            onChange={(e) => {
+                              void persistExperiments(
+                                { nsfw_model_override: e.target.value },
+                                true,
+                              );
+                            }}
+                            className="w-full px-3 py-2 rounded-[6px] border text-[14px] font-normal outline-none cursor-pointer"
+                            style={{
+                              backgroundColor: 'var(--bg-canvas)',
+                              borderColor: 'var(--border-hairline)',
+                              color: 'var(--text-primary)',
+                            }}
+                          >
+                            <option value="">Use default model</option>
+                            {availableModels.map((modelId) => (
+                              <option key={modelId} value={modelId}>
+                                {modelId}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <input
+                          type="text"
+                          value={experiments.nsfw_model_override}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setExperiments((prev) => ({
+                              ...prev,
+                              nsfw_model_override: val,
+                            }));
+                          }}
+                          onBlur={() => {
+                            void persistExperiments(
+                              {
+                                nsfw_model_override:
+                                  experiments.nsfw_model_override.trim(),
+                              },
+                              true,
+                            );
+                          }}
+                          placeholder="Optional model ID override"
+                          className="w-full px-3 py-2 rounded-[6px] border text-[14px] font-normal outline-none"
+                          style={{
+                            backgroundColor: 'var(--bg-canvas)',
+                            borderColor: 'var(--border-hairline)',
+                            color: 'var(--text-primary)',
+                          }}
+                        />
+                        {experiments.nsfw_enabled &&
+                          !experiments.nsfw_model_override.trim() && (
+                            <p
+                              className="text-[12px] font-normal"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              Standard aligned models may refuse unfiltered prompts.
+                            </p>
+                          )}
+                      </div>
+
+                      <div className="flex items-center justify-between gap-4">
+                        <div className="text-[14px] font-normal">
+                          Don't save calls to Past calls
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void persistExperiments({
+                              ephemeral_no_history: !experiments.ephemeral_no_history,
+                            })
+                          }
+                          className="px-3 py-1.5 rounded-[6px] border text-[12px] font-medium cursor-pointer shrink-0"
+                          style={{
+                            backgroundColor: experiments.ephemeral_no_history
+                              ? 'var(--bg-hover)'
+                              : 'var(--bg-canvas)',
+                            borderColor: 'var(--border-hairline)',
+                            color: experiments.ephemeral_no_history
+                              ? 'var(--accent)'
+                              : 'var(--text-muted)',
+                          }}
+                        >
+                          {experiments.ephemeral_no_history ? 'On' : 'Off'}
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-4">
+                        <div className="text-[14px] font-normal">
+                          Pause Memory writes
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void persistExperiments({
+                              pause_memory_writes: !experiments.pause_memory_writes,
+                            })
+                          }
+                          className="px-3 py-1.5 rounded-[6px] border text-[12px] font-medium cursor-pointer shrink-0"
+                          style={{
+                            backgroundColor: experiments.pause_memory_writes
+                              ? 'var(--bg-hover)'
+                              : 'var(--bg-canvas)',
+                            borderColor: 'var(--border-hairline)',
+                            color: experiments.pause_memory_writes
+                              ? 'var(--accent)'
+                              : 'var(--text-muted)',
+                          }}
+                        >
+                          {experiments.pause_memory_writes ? 'On' : 'Off'}
+                        </button>
+                      </div>
+
+                      {/* Collapsible Edit system prompt */}
+                      <div className="space-y-3 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPromptEditorOpen((prev) => {
+                              const next = !prev;
+                              if (next) {
+                                setPromptPersonaId(activePersona.id);
+                              }
+                              return next;
+                            });
+                          }}
+                          className="w-full flex items-center justify-between rounded-[6px] py-1 text-left cursor-pointer"
+                          style={{ color: 'var(--text-muted)' }}
+                          aria-expanded={promptEditorOpen}
+                        >
+                          <span className="text-[12px] font-medium">
+                            Edit system prompt
+                          </span>
+                          {promptEditorOpen ? (
+                            <ChevronDown className="w-4 h-4" strokeWidth={1.5} />
+                          ) : (
+                            <ChevronRight className="w-4 h-4" strokeWidth={1.5} />
+                          )}
+                        </button>
+
+                        {promptEditorOpen && (
+                          <div className="space-y-3">
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {PERSONAS.map((p) => {
+                                const active = promptPersonaId === p.id;
+                                return (
+                                  <button
+                                    key={p.id}
+                                    type="button"
+                                    onClick={() => setPromptPersonaId(p.id)}
+                                    className="py-1.5 rounded-[6px] border text-[12px] cursor-pointer"
+                                    style={{
+                                      backgroundColor: active
+                                        ? 'var(--bg-hover)'
+                                        : 'var(--bg-canvas)',
+                                      borderColor: 'var(--border-hairline)',
+                                      color: active
+                                        ? 'var(--text-primary)'
+                                        : 'var(--text-muted)',
+                                    }}
+                                  >
+                                    <span className={active ? 'font-medium' : 'font-normal'}>
+                                      {p.name}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+
+                            <textarea
+                              rows={6}
+                              value={promptDraft}
+                              onChange={(e) => {
+                                setPromptDraft(e.target.value);
+                                setPromptStatus(null);
+                              }}
+                              disabled={promptLoading}
+                              placeholder={
+                                promptLoading
+                                  ? 'Loading prompt...'
+                                  : 'Enter system prompt...'
+                              }
+                              className="w-full px-3 py-2 rounded-[6px] border text-[12px] font-normal outline-none resize-y"
+                              style={{
+                                backgroundColor: 'var(--bg-canvas)',
+                                borderColor: 'var(--border-hairline)',
+                                color: 'var(--text-primary)',
+                              }}
+                            />
+
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleSavePrompt()}
+                                  disabled={promptSaving || promptLoading}
+                                  className="px-3 py-1.5 rounded-[6px] border text-[12px] font-medium cursor-pointer disabled:opacity-50"
+                                  style={{
+                                    backgroundColor: 'var(--bg-canvas)',
+                                    borderColor: 'var(--border-hairline)',
+                                    color: 'var(--text-primary)',
+                                  }}
+                                >
+                                  {promptSaving ? 'Saving...' : 'Save prompt'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleResetPrompt()}
+                                  disabled={
+                                    promptSaving ||
+                                    promptLoading ||
+                                    !promptBundle?.custom_nsfw_override
+                                  }
+                                  className="px-3 py-1.5 rounded-[6px] border text-[12px] font-normal cursor-pointer disabled:opacity-50"
+                                  style={{
+                                    backgroundColor: 'var(--bg-canvas)',
+                                    borderColor: 'var(--border-hairline)',
+                                    color: 'var(--text-muted)',
+                                  }}
+                                >
+                                  Reset to default
+                                </button>
+                              </div>
+
+                              {promptStatus && (
+                                <span
+                                  className="text-[12px] font-normal"
+                                  style={{ color: 'var(--text-muted)' }}
+                                >
+                                  {promptStatus}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {experimentsError && (
+                      <p
+                        role="alert"
+                        className="text-[12px] font-normal"
+                        style={{ color: 'var(--accent)' }}
+                      >
+                        {experimentsError}
+                      </p>
+                    )}
+                  </div>
+                )}
               </section>
             </div>
           </aside>
