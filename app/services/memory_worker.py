@@ -4,6 +4,7 @@ Uses LLM prompts to generate summaries and extract user facts with contradiction
 """
 
 import asyncio
+import inspect
 import json
 import time
 from typing import Any, Dict, List, Optional
@@ -53,9 +54,11 @@ class MemoryWorker:
         conversation = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages)
         summary_prompt = SESSION_SUMMARY_PROMPT + f"\n\nContext:\n{conversation}"
         try:
-            response = await self.llm.generate_stream(
+            response = self.llm.generate_stream(
                 messages=[{"role": "user", "content": summary_prompt}]
             )
+            if inspect.isawaitable(response):
+                response = await response
             raw = "".join([t async for t in response])
             try:
                 return json.loads(raw)
@@ -83,9 +86,11 @@ class MemoryWorker:
         conversation = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages)
         fact_prompt = FACT_EXTRACTION_PROMPT + f"\n\nContext:\n{conversation}"
         try:
-            response = await self.llm.generate_stream(
+            response = self.llm.generate_stream(
                 messages=[{"role": "user", "content": fact_prompt}]
             )
+            if inspect.isawaitable(response):
+                response = await response
             raw = "".join([t async for t in response])
             try:
                 facts = json.loads(raw)
@@ -104,6 +109,7 @@ class MemoryWorker:
         session_id: str,
         user_id: str,
         messages: List[Dict[str, str]],
+        extract_facts: bool = True,
     ) -> None:
         """Run background memory extraction tasks after a session or turn."""
         logger.info(f"Starting background memory tasks for session {session_id}")
@@ -123,32 +129,33 @@ class MemoryWorker:
         except Exception as e:
             logger.error(f"Failed to persist session summary: {e}")
 
-        # Extract user facts
-        facts = await self.extract_facts(messages)
-        for fact in facts:
-            try:
-                fact_text = fact.get("fact_text", "")
-                category = fact.get("category", "personal")
-                confidence = fact.get("confidence", 0.5)
+        # Extract user facts (skipped when remember_details=False)
+        if extract_facts:
+            facts = await self.extract_facts(messages)
+            for fact in facts:
+                try:
+                    fact_text = fact.get("fact_text", "")
+                    category = fact.get("category", "personal")
+                    confidence = fact.get("confidence", 0.5)
 
-                # Check for contradictions with existing facts
-                existing_facts = await self.db.get_user_facts(user_id)
-                similar = self._find_contradicting_fact(fact_text, existing_facts)
+                    # Check for contradictions with existing facts
+                    existing_facts = await self.db.get_user_facts(user_id)
+                    similar = self._find_contradicting_fact(fact_text, existing_facts)
 
-                if similar:
-                    # Update existing fact instead of duplicating
-                    await self.db.update_fact(similar["id"], fact_text, confidence)
-                    logger.info(f"Updated existing fact {similar['id']} due to contradiction")
-                else:
-                    await self.db.add_fact(
-                        user_id=user_id,
-                        fact_text=fact_text,
-                        category=category,
-                        confidence=confidence,
-                        source_session_id=session_id,
-                    )
-            except Exception as e:
-                logger.error(f"Failed to persist fact {fact}: {e}")
+                    if similar:
+                        # Update existing fact instead of duplicating
+                        await self.db.update_fact(similar["id"], fact_text, confidence)
+                        logger.info(f"Updated existing fact {similar['id']} due to contradiction")
+                    else:
+                        await self.db.add_fact(
+                            user_id=user_id,
+                            fact_text=fact_text,
+                            category=category,
+                            confidence=confidence,
+                            source_session_id=session_id,
+                        )
+                except Exception as e:
+                    logger.error(f"Failed to persist fact {fact}: {e}")
 
         logger.info(f"Memory tasks completed for session {session_id}")
 
@@ -171,11 +178,14 @@ async def handle_session_end(
     session_id: str,
     user_id: str,
     messages: List[Dict[str, str]],
+    extract_facts: bool = True,
 ) -> None:
     """Run memory consolidation as a background task when a session ends."""
     async def _run_with_logging():
         try:
-            await worker.run_memory_tasks(session_id, user_id, messages)
+            await worker.run_memory_tasks(
+                session_id, user_id, messages, extract_facts=extract_facts
+            )
         except Exception as e:
             logger.error(f"Memory task failed for session {session_id}: {e}")
     asyncio.create_task(_run_with_logging())

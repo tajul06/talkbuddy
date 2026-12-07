@@ -14,8 +14,10 @@ Features:
 
 import asyncio
 import json
-from typing import Optional
+from typing import Any, Dict, List, Optional
+import uuid
 
+import anyio
 import numpy as np
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from websockets.exceptions import ConnectionClosed
@@ -26,7 +28,7 @@ from app.core.logging import get_logger
 from app.pipeline.orchestrator import PipelineOrchestrator
 from app.schemas import ws_messages
 from app.services.llm_service import LLMService
-from app.services.session_service import session_service
+from app.services.session_service import ChatMessage, SessionState, session_service
 from app.services.stt_service import STTService
 from app.services.tts_service import TTSService
 from app.services.vad_service import VADService
@@ -51,6 +53,25 @@ def init_services(vad: VADService, stt: STTService, llm: LLMService, tts: TTSSer
     tts_service = tts
 
 
+def _build_resume_context(transcript: Dict[str, Any], max_turns: int = 10) -> str:
+    """Format a resumed session's summary and recent turns for system prompt injection."""
+    parts: List[str] = []
+    summary_text = transcript.get("summary_text")
+    if summary_text:
+        parts.append(f"Summary of previous session: {summary_text}")
+
+    turns = [
+        m for m in transcript.get("messages", [])
+        if m.get("role") in ("user", "assistant") and m.get("content")
+    ]
+    if turns:
+        recent = turns[-max_turns:]
+        formatted = "\n".join(f"- {m['role']}: {m['content']}" for m in recent)
+        parts.append(f"Recent turns from previous session:\n{formatted}")
+
+    return "\n\n".join(parts)
+
+
 @router.websocket("/voice/stream")
 async def voice_stream(websocket: WebSocket):
     """
@@ -68,9 +89,32 @@ async def voice_stream(websocket: WebSocket):
     await websocket.accept()
 
     session_id: Optional[str] = None
+    user_id: str = "default_user"
     voice: str = settings.tts.voice
+    init_msg: Optional[ws_messages.WsInitMessage] = None
+    session: Optional[SessionState] = None
     orchestrator: Optional[PipelineOrchestrator] = None
     audio_sender_task: Optional[asyncio.Task] = None
+    opening_task: Optional[asyncio.Task] = None
+    pending_db_tasks: set[asyncio.Task] = set()
+    closing = False
+
+    db_service = session_service.db
+    memory_service = session_service.memory_service
+    memory_worker = session_service.memory_worker
+
+    async def _safe_send_json(payload: Dict[str, Any]) -> None:
+        if closing:
+            return
+        try:
+            await websocket.send_json(payload)
+        except (WebSocketDisconnect, ConnectionClosed, RuntimeError):
+            pass
+
+    def _track_db_task(coro) -> None:
+        task = asyncio.create_task(coro)
+        pending_db_tasks.add(task)
+        task.add_done_callback(pending_db_tasks.discard)
 
     try:
         # Wait for init message
@@ -82,13 +126,51 @@ async def voice_stream(websocket: WebSocket):
             await websocket.close()
             return
 
-        # Get or create session
-        session = session_service.get_or_create(init_msg.session_id)
+        # Determine user_id (default if not provided)
+        user_id = init_msg.user_id or "default_user"
+
+        # Get or create session (incognito sessions stay strictly in memory)
+        if init_msg.incognito:
+            session = SessionState(
+                session_id=init_msg.session_id or str(uuid.uuid4()),
+                system_prompt=init_msg.system_prompt,
+                user_id=user_id,
+            )
+        else:
+            session = session_service.get_or_create(
+                init_msg.session_id,
+                system_prompt=init_msg.system_prompt,
+                user_id=user_id,
+                persist=False,
+            )
+            if init_msg.system_prompt:
+                session.system_prompt = init_msg.system_prompt
+                session.history[0] = ChatMessage(role="system", content=init_msg.system_prompt)
+
+            if db_service and db_service.is_connected:
+                await db_service.create_session(
+                    session.session_id,
+                    user_id,
+                    persona_id=init_msg.persona_id,
+                    persona_name=init_msg.persona_name,
+                )
+
         session_id = session.session_id
 
-        # Override system prompt if provided
-        if init_msg.system_prompt:
-            session.history[0] = {"role": "system", "content": init_msg.system_prompt}
+        # Inject resumed session summary/transcript into initial system context if requested
+        if init_msg.resume_from_session_id and db_service and db_service.is_connected:
+            transcript = await db_service.get_session_transcript(init_msg.resume_from_session_id)
+            if transcript is None:
+                logger.debug(
+                    f"Resume session {init_msg.resume_from_session_id} not found; starting clean session"
+                )
+            else:
+                resume_context = _build_resume_context(transcript)
+                if resume_context:
+                    base_prompt = session.history[0].content if session.history else session.system_prompt
+                    combined = f"{base_prompt}\n\n### Resumed Session Context:\n{resume_context}"
+                    session.system_prompt = combined
+                    session.history[0] = ChatMessage(role="system", content=combined)
 
         # Override voice if provided
         if init_msg.voice:
@@ -103,23 +185,49 @@ async def voice_stream(websocket: WebSocket):
 
         logger.info(f"WebSocket session {session_id} connected")
 
+        assistant_chunks: List[str] = []
+        speaking_turns_pending = 0
+        deferred_listening = False
+
         # Create pipeline orchestrator with callbacks
         def on_state_change(state: str):
-            asyncio.create_task(websocket.send_json(ws_messages.make_agent_state(state)))
+            nonlocal speaking_turns_pending, deferred_listening
+            if state == "SPEAKING":
+                speaking_turns_pending += 1
+                deferred_listening = False
+            elif state == "LISTENING" and speaking_turns_pending > 0:
+                deferred_listening = True
+                return
+            if not closing:
+                asyncio.create_task(_safe_send_json(ws_messages.make_agent_state(state)))
 
         def on_vad_event(state: str, probability: float):
-            asyncio.create_task(websocket.send_json(ws_messages.make_vad_state(state, probability)))
+            if not closing:
+                asyncio.create_task(_safe_send_json(ws_messages.make_vad_state(state, probability)))
 
         def on_transcript(text: str):
-            # Add user message to history
             session.add_message("user", text)
-            asyncio.create_task(websocket.send_json(ws_messages.make_transcript(text)))
+            if not init_msg.incognito and db_service and db_service.is_connected:
+                _track_db_task(db_service.add_message(session_id, "user", text))
+            if not closing:
+                asyncio.create_task(_safe_send_json(ws_messages.make_transcript(text)))
 
         def on_llm_chunk(token: str):
-            asyncio.create_task(websocket.send_json(ws_messages.make_llm_chunk(token)))
+            assistant_chunks.append(token)
+            if not closing:
+                asyncio.create_task(_safe_send_json(ws_messages.make_llm_chunk(token)))
 
         def on_interrupted():
-            asyncio.create_task(websocket.send_json(ws_messages.make_interrupted()))
+            if not closing:
+                asyncio.create_task(_safe_send_json(ws_messages.make_interrupted()))
+
+        if not init_msg.incognito and memory_service is not None:
+            history_provider = lambda: session.get_context(
+                memory_service=memory_service,
+                include_long_term_facts=init_msg.remember_details,
+            )
+        else:
+            history_provider = lambda: session.get_context()
 
         orchestrator = PipelineOrchestrator(
             vad=vad_service,
@@ -131,34 +239,56 @@ async def voice_stream(websocket: WebSocket):
             on_llm_chunk=on_llm_chunk,
             on_interrupted=on_interrupted,
             on_vad_event=on_vad_event,
-            conversation_history_provider=lambda: session.get_context(),
+            conversation_history_provider=history_provider,
+            tts_speed=init_msg.tts_speed,
+            vad_min_silence_ms=init_msg.vad_min_silence_ms,
+            allow_barge_in=init_msg.allow_barge_in,
         )
 
         # Start audio sender coroutine
         async def send_audio_loop():
             """Consume TTS audio from orchestrator and send as binary frames."""
+            nonlocal speaking_turns_pending, deferred_listening
             try:
                 async for audio_float32 in orchestrator.audio_output_stream():
                     if audio_float32 is None:
+                        assistant_text = "".join(assistant_chunks)
+                        assistant_chunks.clear()
+                        if assistant_text.strip():
+                            session.add_message("assistant", assistant_text)
+                            if not init_msg.incognito and db_service and db_service.is_connected:
+                                _track_db_task(db_service.add_message(session_id, "assistant", assistant_text))
                         # End of turn
                         await websocket.send_json(ws_messages.make_turn_end())
+                        if speaking_turns_pending > 0:
+                            speaking_turns_pending -= 1
+                        if speaking_turns_pending == 0 and deferred_listening:
+                            deferred_listening = False
+                            await _safe_send_json(ws_messages.make_agent_state("LISTENING"))
                         continue
 
                     # Convert 24kHz float32 → 16-bit PCM
                     audio_pcm16 = float32_to_pcm16(audio_float32)
                     await websocket.send_bytes(audio_pcm16)
-            except (WebSocketDisconnect, ConnectionClosed):
+            except (WebSocketDisconnect, ConnectionClosed, RuntimeError):
                 pass
             except Exception as e:
                 logger.error(f"Audio sender error: {e}")
 
         audio_sender_task = asyncio.create_task(send_audio_loop())
 
+        if init_msg.opening_text:
+            opening_task = asyncio.create_task(
+                orchestrator.speak_text(init_msg.opening_text, voice=voice)
+            )
+
         # Main receiver loop
         while True:
             message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                break
 
-            if "text" in message:
+            if "text" in message and message["text"] is not None:
                 # JSON control message
                 try:
                     msg_dict = json.loads(message["text"])
@@ -177,7 +307,7 @@ async def voice_stream(websocket: WebSocket):
                 except json.JSONDecodeError as e:
                     await websocket.send_json(ws_messages.make_error("INVALID_JSON", str(e)))
 
-            elif "bytes" in message:
+            elif "bytes" in message and message["bytes"] is not None:
                 # Binary audio frame (16kHz 16-bit PCM)
                 audio_bytes = message["bytes"]
 
@@ -206,26 +336,51 @@ async def voice_stream(websocket: WebSocket):
 
     except Exception as e:
         logger.error(f"WebSocket error: {e}")
-        try:
-            await websocket.send_json(ws_messages.make_error("SERVER_ERROR", str(e)))
-        except Exception:
-            pass
+        await _safe_send_json(ws_messages.make_error("SERVER_ERROR", str(e)))
 
     finally:
-        # Cleanup
-        if audio_sender_task and not audio_sender_task.done():
-            audio_sender_task.cancel()
+        closing = True
+
+        with anyio.CancelScope(shield=True):
+            if orchestrator:
+                orchestrator.interrupt()  # Stop any ongoing generation
+
+            if opening_task and not opening_task.done():
+                opening_task.cancel()
+                try:
+                    await opening_task
+                except asyncio.CancelledError:
+                    pass
+
+            if audio_sender_task and not audio_sender_task.done():
+                audio_sender_task.cancel()
+                try:
+                    await audio_sender_task
+                except asyncio.CancelledError:
+                    pass
+
+            if pending_db_tasks:
+                await asyncio.gather(*list(pending_db_tasks), return_exceptions=True)
+
+            if init_msg is not None and not init_msg.incognito and session is not None:
+                if db_service and db_service.is_connected:
+                    await db_service.end_session(session_id)
+                if memory_worker:
+                    history_dicts = [
+                        {"role": m.role, "content": m.content}
+                        for m in session.history[1:]
+                    ]
+                    if history_dicts:
+                        await memory_worker.run_memory_tasks(
+                            session_id,
+                            user_id,
+                            history_dicts,
+                            extract_facts=init_msg.remember_details,
+                        )
+
             try:
-                await audio_sender_task
-            except asyncio.CancelledError:
+                await websocket.close()
+            except Exception:
                 pass
-
-        if orchestrator:
-            orchestrator.interrupt()  # Stop any ongoing generation
-
-        try:
-            await websocket.close()
-        except Exception:
-            pass
 
         logger.info(f"WebSocket session {session_id} cleaned up")

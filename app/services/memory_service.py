@@ -37,6 +37,8 @@ class MemoryService:
         user_id: str,
         recent_turns: List[Dict[str, str]],
         new_message: Optional[Dict[str, str]] = None,
+        include_long_term_facts: bool = True,
+        system_prompt: Optional[str] = None,
     ) -> List[Dict[str, str]]:
         """
         Assemble full prompt according to the required memory layers.
@@ -48,17 +50,18 @@ class MemoryService:
         # 1. System prompt + persona (always included)
         messages.append({
             "role": "system",
-            "content": self.default_system_prompt,
+            "content": system_prompt if system_prompt is not None else self.default_system_prompt,
         })
 
-        # 2. User long-term facts
-        facts = await self._get_user_facts(user_id)
-        if facts:
-            facts_section = "\n\n### Known Facts About The User:\n"
-            facts_section += "\n".join(
-                f"- {fact.get('fact_text', '')}" for fact in facts
-            )
-            messages.append({"role": "system", "content": facts_section})
+        # 2. User long-term facts (skipped when remember_details=False)
+        if include_long_term_facts:
+            facts = await self._get_user_facts(user_id)
+            if facts:
+                facts_section = "\n\n### Known Facts About The User:\n"
+                facts_section += "\n".join(
+                    f"- {fact.get('fact_text', '')}" for fact in facts
+                )
+                messages.append({"role": "system", "content": facts_section})
 
         # 3. Recent session summaries (last 3 summaries)
         summaries = await self._get_recent_summaries(user_id)

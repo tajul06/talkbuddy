@@ -21,8 +21,21 @@ class WsInitMessage(BaseModel):
     """Sent by client at connection start to configure the session."""
     type: Literal["init"] = "init"
     session_id: Optional[str] = Field(default=None, description="Existing session to resume")
+    user_id: Optional[str] = Field(default=None, description="User ID for memory persistence (default: 'default_user')")
     voice: Optional[str] = Field(default=None, description="Kokoro voice override")
     system_prompt: Optional[str] = Field(default=None, description="Custom system prompt")
+    persona_id: Optional[str] = Field(default=None, description="Persona identifier")
+    persona_name: Optional[str] = Field(default=None, description="Persona display name")
+    tts_speed: Optional[float] = Field(default=None, description="Per-session TTS speed multiplier override")
+    vad_min_silence_ms: Optional[int] = Field(default=None, description="Per-session VAD min silence duration in ms")
+    allow_barge_in: bool = Field(default=True, description="Whether user speech can interrupt agent output")
+    remember_details: bool = Field(default=True, description="Whether to extract and inject long-term user facts")
+    incognito: bool = Field(default=False, description="If true, skip database persistence and memory tasks")
+    opening_text: Optional[str] = Field(default=None, description="Optional greeting spoken immediately on init")
+    resume_from_session_id: Optional[str] = Field(
+        default=None,
+        description="Optional past session ID whose summary and transcript are injected into initial context",
+    )
 
 
 class WsInterruptMessage(BaseModel):

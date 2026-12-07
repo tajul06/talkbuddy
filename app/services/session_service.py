@@ -71,7 +71,11 @@ class SessionState:
         if len(self.history) > SESSION_MAX_HISTORY:
             self.history = [self.history[0]] + self.history[-(SESSION_MAX_HISTORY - 1):]
 
-    async def get_context(self, memory_service: Optional[MemoryService] = None) -> List[Dict[str, str]]:
+    async def get_context(
+        self,
+        memory_service: Optional[MemoryService] = None,
+        include_long_term_facts: bool = True,
+    ) -> List[Dict[str, str]]:
         """
         Get enriched conversation context for LLM.
 
@@ -83,7 +87,13 @@ class SessionState:
         if memory_service is None:
             return [{"role": m.role, "content": m.content} for m in self.history]
 
-        # Get recent turns (excluding system prompt, which is in memory_service)
+        system_prompt = (
+            self.history[0].content
+            if self.history and self.history[0].role == "system"
+            else self.system_prompt
+        )
+
+        # Get recent turns (excluding system prompt, which is passed explicitly)
         recent_turns = [
             {"role": m.role, "content": m.content}
             for m in self.history[1:]  # Skip the system message
@@ -94,6 +104,8 @@ class SessionState:
             user_id=self.user_id,
             recent_turns=recent_turns,
             new_message=None,
+            include_long_term_facts=include_long_term_facts,
+            system_prompt=system_prompt,
         )
 
     def is_expired(self) -> bool:
@@ -129,6 +141,7 @@ class SessionService:
         session_id: Optional[str] = None,
         system_prompt: Optional[str] = None,
         user_id: str = "default_user",
+        persist: bool = True,
     ) -> SessionState:
         """
         Create a new session.
@@ -137,6 +150,7 @@ class SessionService:
             session_id: Optional custom session ID (auto-generated if None)
             system_prompt: Optional custom system prompt
             user_id: User identifier for memory persistence
+            persist: Whether to schedule creation in the database
 
         Returns:
             The newly created SessionState
@@ -148,7 +162,7 @@ class SessionService:
         self._sessions[session_id] = session
 
         # Create session in database
-        if self.db:
+        if persist and self.db:
             _schedule_task(self.db.create_session(session_id, user_id))
 
         logger.debug(f"Created session {session_id} for user {user_id}")
@@ -159,6 +173,7 @@ class SessionService:
         session_id: Optional[str] = None,
         system_prompt: Optional[str] = None,
         user_id: str = "default_user",
+        persist: bool = True,
     ) -> SessionState:
         """
         Get an existing session or create a new one if not found.
@@ -168,7 +183,7 @@ class SessionService:
         if session_id and session_id in self._sessions:
             return self._sessions[session_id]
 
-        return self.create(session_id, system_prompt, user_id)
+        return self.create(session_id, system_prompt, user_id, persist=persist)
 
     def get(self, session_id: str) -> Optional[SessionState]:
         """
