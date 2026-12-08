@@ -8,6 +8,14 @@ TalkBuddy delivers low-latency, full-duplex voice conversations using local spee
 
 ---
 
+## Preview
+
+| Dashboard | Live Voice Call |
+|---|---|
+| ![TalkBuddy Dashboard](docs/images/dashboard.png) | ![TalkBuddy Call UI](docs/images/call-ui.png) |
+
+---
+
 ## Features
 
 - **Real-time full-duplex streaming** — Bidirectional WebSocket audio with pipelined sentence-by-sentence TTS synthesis
