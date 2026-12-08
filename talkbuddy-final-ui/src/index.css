@@ -1,0 +1,65 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --bg-canvas: #F5F2EB;
+  --bg-surface: #ECE8DF;
+  --bg-hover: #E4DFD4;
+  --border-hairline: #DDD7CB;
+  --text-primary: #1C1A18;
+  --text-muted: #6E685F;
+  --accent: #B8533B;
+  --accent-think: #B37B35;
+
+  --font-serif: 'Instrument Serif', Georgia, serif;
+  --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
+}
+
+.dark {
+  --bg-canvas: #141312;
+  --bg-surface: #1B1917;
+  --bg-hover: #22201D;
+  --border-hairline: #292623;
+  --text-primary: #EDEAE4;
+  --text-muted: #8A847B;
+  --accent: #C8644B;
+  --accent-think: #C98F49;
+}
+
+@layer base {
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+.font-serif-display {
+  font-family: var(--font-serif);
+}
+
+@keyframes previewSlide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(200%);
+  }
+}
+
+.animate-preview-slide {
+  animation: previewSlide 1.1s linear infinite;
+}
+
+.flat-scroll::-webkit-scrollbar {
+  width: 4px;
+}
+
+.flat-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.flat-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--border-hairline);
+}

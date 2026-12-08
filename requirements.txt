@@ -16,12 +16,10 @@ onnxruntime
 
 # Speech-to-Text
 faster-whisper
+onnx-asr[cpu,hub]
 
 # Text-to-Speech
 kokoro
-
-# LLM (already installed — listed for reference only)
-# llama-cpp-python
 
 # Logging
 loguru
@@ -30,3 +28,6 @@ loguru
 pytest
 pytest-asyncio
 httpx
+
+# OpenAI-compatible LLM Client
+openai
