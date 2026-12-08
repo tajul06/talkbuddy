@@ -93,7 +93,7 @@ TalkBuddy delivers low-latency, full-duplex voice conversations using local spee
 ### 1. Clone the Repository
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/tajul06/talkbuddy.git
 cd talkbuddy
 ```
 
