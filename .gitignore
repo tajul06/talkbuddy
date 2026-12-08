@@ -43,17 +43,40 @@ htmlcov/
 *.log
 logs/
 
-# Test files
+# Test & audio files
 test*.py
-test*.wav
-recording.wav
+*.wav
+
+# Local database
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Local binaries & TTS assets
+CrispASR tts/
+
+# Analysis & AI agent artifacts
+graphify-out/
+graphify_out_analyze.py
+.claude/
+.superpowers/
+.gemini/
+.agents/
+.cursor/
+docs/superpowers/
+AGENTS.md
+GEMINI.md
 
 # Scripts
 start_llm_server.sh
 
-# Node modules
+# Node modules & builds
+node_modules/
 talkbuddy-ui/node_modules/
 talkbuddy-ui/dist/
+talkbuddy-final-ui/node_modules/
+talkbuddy-final-ui/dist/
 
 # Documentation
 PROGRESS.md
